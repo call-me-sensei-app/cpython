@@ -58,6 +58,14 @@ OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #include "pycore_unicodeobject.h" // struct _Py_unicode_state
 #include "pycore_unicodeobject_generated.h"  // _PyUnicode_InitStaticStrings()
 
+#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+#  include <arm_neon.h>
+#  define UNICODE_SIMD_NEON64 1
+#elif defined(__SSE2__) || (defined(_MSC_VER) && defined(_M_X64))
+#  include <emmintrin.h>
+#  define UNICODE_SIMD_SSE2 1
+#endif
+
 #include "stringlib/eq.h"         // unicode_eq()
 #include <stddef.h>               // ptrdiff_t
 
@@ -4918,6 +4926,94 @@ PyUnicode_DecodeUTF8(const char *s,
 static Py_ssize_t
 ascii_decode(const char *start, const char *end, Py_UCS1 *dest)
 {
+#if defined(UNICODE_SIMD_NEON64)
+    const unsigned char *p = (const unsigned char *)start;
+    const unsigned char *e = (const unsigned char *)end;
+    Py_UCS1 *q = dest;
+
+    while (p + 64 <= e) {
+        uint8x16_t v0 = vld1q_u8(p);
+        uint8x16_t v1 = vld1q_u8(p + 16);
+        uint8x16_t v2 = vld1q_u8(p + 32);
+        uint8x16_t v3 = vld1q_u8(p + 48);
+        uint8x16_t acc = vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3));
+        if (vmaxvq_u8(acc) >= 0x80) {
+            break;
+        }
+        vst1q_u8(q, v0);
+        vst1q_u8(q + 16, v1);
+        vst1q_u8(q + 32, v2);
+        vst1q_u8(q + 48, v3);
+        p += 64;
+        q += 64;
+    }
+    while (p + 16 <= e) {
+        uint8x16_t v = vld1q_u8(p);
+        if (vmaxvq_u8(v) >= 0x80) {
+            break;
+        }
+        vst1q_u8(q, v);
+        p += 16;
+        q += 16;
+    }
+    if (p + 8 <= e) {
+        uint64_t value;
+        memcpy(&value, p, 8);
+        if ((value & 0x8080808080808080ULL) == 0) {
+            memcpy(q, &value, 8);
+            p += 8;
+            q += 8;
+        }
+    }
+    while (p < e) {
+        unsigned char c = *p;
+        if (c & 0x80) {
+            break;
+        }
+        *q++ = c;
+        p++;
+    }
+    return (const char *)p - start;
+#elif defined(UNICODE_SIMD_SSE2)
+    const unsigned char *p = (const unsigned char *)start;
+    const unsigned char *e = (const unsigned char *)end;
+    Py_UCS1 *q = dest;
+
+    while (p + 64 <= e) {
+        __m128i v0 = _mm_loadu_si128((const __m128i *)p);
+        __m128i v1 = _mm_loadu_si128((const __m128i *)(p + 16));
+        __m128i v2 = _mm_loadu_si128((const __m128i *)(p + 32));
+        __m128i v3 = _mm_loadu_si128((const __m128i *)(p + 48));
+        __m128i acc = _mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3));
+        if (_mm_movemask_epi8(acc) != 0) {
+            break;
+        }
+        _mm_storeu_si128((__m128i *)q, v0);
+        _mm_storeu_si128((__m128i *)(q + 16), v1);
+        _mm_storeu_si128((__m128i *)(q + 32), v2);
+        _mm_storeu_si128((__m128i *)(q + 48), v3);
+        p += 64;
+        q += 64;
+    }
+    while (p + 16 <= e) {
+        __m128i v = _mm_loadu_si128((const __m128i *)p);
+        if (_mm_movemask_epi8(v) != 0) {
+            break;
+        }
+        _mm_storeu_si128((__m128i *)q, v);
+        p += 16;
+        q += 16;
+    }
+    while (p < e) {
+        unsigned char c = *p;
+        if (c & 0x80) {
+            break;
+        }
+        *q++ = c;
+        p++;
+    }
+    return (const char *)p - start;
+#else
     const char *p = start;
 
 #if SIZEOF_SIZE_T <= SIZEOF_VOID_P
@@ -4967,6 +5063,7 @@ ascii_decode(const char *start, const char *end, Py_UCS1 *dest)
     }
     memcpy(dest, start, p - start);
     return p - start;
+#endif
 }
 
 static PyObject *
