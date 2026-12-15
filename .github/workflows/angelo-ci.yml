@@ -1,0 +1,101 @@
+name: Angelo CPython 3.13 CI
+
+on:
+  push:
+    branches:
+      - 'angelo/*'
+    tags:
+      - 'v3.13.*-angelo.*'
+  pull_request:
+    branches:
+      - 'angelo/*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: angelo-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos-arm64:
+    name: macOS arm64 (tail-call + NEON + PGO/ThinLTO)
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build optimized CPython 3.13 (tail-call + zlib-ng + OpenSSL 3.5.6 + PGO + ThinLTO)
+        run: |
+          ./Tools/angelo/build_macos.sh \
+            --prefix "$RUNNER_TEMP/cpython-macos-arm64" \
+            --work-dir "$RUNNER_TEMP/build" \
+            --seal-bytecode
+
+      - name: Run core regression suite and SIMD/ABI checks
+        run: |
+          PY="$RUNNER_TEMP/cpython-macos-arm64/bin/python3.13"
+          "$PY" -c "import sys, sysconfig, zlib, ssl; print(sys.version, 'tail_call=', sysconfig.get_config_var('Py_TAIL_CALL_INTERP'), 'zlib=', zlib.ZLIB_RUNTIME_VERSION, 'ssl=', ssl.OPENSSL_VERSION)"
+          "$PY" -m test -j4 \
+            test_monitoring test_sys_settrace \
+            test_generators test_coroutines test_asyncgen test_exceptions \
+            test_frame test_dis test_opcodes test_opcache \
+            test_json test_codecs test_str test_bytes test_utf8_mode \
+            test_zlib test_gzip test_hashlib test_re test_importlib \
+            test_ctypes test_gc test_marshal test_ast test_compile
+
+      - name: Package macOS arm64 tarball
+        run: |
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/cpython-angelo-macos-arm64.tar.gz" cpython-macos-arm64
+
+      - name: Upload macOS arm64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cpython-angelo-macos-arm64
+          path: ${{ runner.temp }}/cpython-angelo-macos-arm64.tar.gz
+          retention-days: 14
+
+  linux-x86_64:
+    name: Linux x86_64 (SSE2 + PGO/LTO + zlib-ng)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake curl libbz2-dev libffi-dev liblzma-dev \
+            libncurses-dev libreadline-dev libsqlite3-dev pkg-config uuid-dev
+
+      - name: Build optimized CPython 3.13 (SSE2 + zlib-ng + OpenSSL 3.5.6 + PGO + LTO)
+        run: |
+          ./Tools/angelo/build_linux.sh \
+            --prefix "$RUNNER_TEMP/cpython-linux-x86_64" \
+            --work-dir "$RUNNER_TEMP/build" \
+            --seal-bytecode
+
+      - name: Run core regression suite
+        run: |
+          PY="$RUNNER_TEMP/cpython-linux-x86_64/bin/python3.13"
+          "$PY" -c "import sys, sysconfig, zlib, ssl; print(sys.version, 'tail_call=', sysconfig.get_config_var('Py_TAIL_CALL_INTERP'), 'zlib=', zlib.ZLIB_RUNTIME_VERSION, 'ssl=', ssl.OPENSSL_VERSION)"
+          "$PY" -m test -j4 \
+            test_monitoring test_sys_settrace \
+            test_generators test_coroutines test_asyncgen test_exceptions \
+            test_frame test_dis test_opcodes test_opcache \
+            test_json test_codecs test_str test_bytes test_utf8_mode \
+            test_zlib test_gzip test_hashlib test_re test_importlib \
+            test_ctypes test_gc test_marshal test_ast test_compile
+
+      - name: Package Linux x86_64 tarball
+        run: |
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/cpython-angelo-linux-x86_64.tar.gz" cpython-linux-x86_64
+
+      - name: Upload Linux x86_64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cpython-angelo-linux-x86_64
+          path: ${{ runner.temp }}/cpython-angelo-linux-x86_64.tar.gz
+          retention-days: 14
