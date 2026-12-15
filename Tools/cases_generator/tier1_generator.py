@@ -90,7 +90,7 @@ def write_uop(
                 if inst.family is None:
                     out.emit(f"(void){cache.name};\n")
             offset += cache.size
-        emit_tokens(out, uop, stack, inst)
+        emit_tokens(out, uop, stack, inst, rewrite_tier1_gotos=True)
         if uop.properties.stores_sp:
             for i, var in enumerate(uop.stack.outputs):
                 out.emit(stack.push(var))
@@ -115,6 +115,63 @@ def uses_this(inst: Instruction) -> bool:
     return False
 
 
+INSTRUMENTED_GO_TO_TARGETS = (
+    "LOAD_SUPER_ATTR",
+    "CALL",
+    "CALL_KW",
+    "CALL_FUNCTION_EX",
+)
+
+
+def emit_instruction_body(
+    target_name: str,
+    opcode_name: str,
+    inst: Instruction,
+    out: CWriter,
+) -> None:
+    needs_this = uses_this(inst)
+    out.emit("\n")
+    out.emit(f"TARGET({target_name}) {{\n")
+    out.emit("#if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP\n")
+    out.emit(f"uint8_t opcode = {opcode_name};\n")
+    out.emit("(void)opcode;\n")
+    out.emit("#endif\n")
+    unused_guard = "(void)this_instr;\n" if inst.family is None else ""
+    if needs_this and not inst.is_target:
+        out.emit("_Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;\n")
+        out.emit(unused_guard)
+    else:
+        out.emit("frame->instr_ptr = next_instr;\n")
+    out.emit(f"next_instr += {inst.size};\n")
+    out.emit(f"INSTRUCTION_STATS({opcode_name});\n")
+    if inst.is_target:
+        if target_name == opcode_name:
+            out.emit(f"PREDICTED({target_name});\n")
+        if needs_this:
+            out.emit(f"_Py_CODEUNIT *this_instr = next_instr - {inst.size};\n")
+            out.emit(unused_guard)
+    if inst.family is not None:
+        out.emit(
+            f"static_assert({inst.family.size} == {inst.size-1}"
+            ', "incorrect cache size");\n'
+        )
+    declare_variables(inst, out)
+    offset = 1  # The instruction itself
+    stack = Stack()
+    for part in inst.parts:
+        # Only emit braces if more than one uop
+        insert_braces = len([p for p in inst.parts if isinstance(p, Uop)]) > 1
+        offset = write_uop(part, out, offset, stack, inst, insert_braces)
+    out.start_line()
+    if not inst.parts[-1].properties.always_exits:
+        stack.flush(out)
+        if inst.parts[-1].properties.ends_with_eval_breaker:
+            out.emit("CHECK_EVAL_BREAKER();\n")
+        out.emit("DISPATCH();\n")
+    out.start_line()
+    out.emit("}\n")
+
+
 def generate_tier1(
     filenames: list[str], analysis: Analysis, outfile: TextIO, lines: bool
 ) -> None:
@@ -130,43 +187,13 @@ def generate_tier1(
     out = CWriter(outfile, 2, lines)
     out.emit("\n")
     for name, inst in sorted(analysis.instructions.items()):
-        needs_this = uses_this(inst)
-        out.emit("\n")
-        out.emit(f"TARGET({name}) {{\n")
-        unused_guard = "(void)this_instr;\n" if inst.family is None else ""
-        if needs_this and not inst.is_target:
-            out.emit(f"_Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;\n")
-            out.emit(unused_guard)
-        else:
-            out.emit(f"frame->instr_ptr = next_instr;\n")
-        out.emit(f"next_instr += {inst.size};\n")
-        out.emit(f"INSTRUCTION_STATS({name});\n")
-        if inst.is_target:
-            out.emit(f"PREDICTED({name});\n")
-            if needs_this:
-                out.emit(f"_Py_CODEUNIT *this_instr = next_instr - {inst.size};\n")
-                out.emit(unused_guard)
-        if inst.family is not None:
-            out.emit(
-                f"static_assert({inst.family.size} == {inst.size-1}"
-                ', "incorrect cache size");\n'
+        emit_instruction_body(name, name, inst, out)
+        if name in INSTRUMENTED_GO_TO_TARGETS:
+            out.emit("#if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP\n")
+            emit_instruction_body(
+                f"INSTRUMENTED_BODY_{name}", f"INSTRUMENTED_{name}", inst, out
             )
-        declare_variables(inst, out)
-        offset = 1  # The instruction itself
-        stack = Stack()
-        for part in inst.parts:
-            # Only emit braces if more than one uop
-            insert_braces = len([p for p in inst.parts if isinstance(p, Uop)]) > 1
-            offset = write_uop(part, out, offset, stack, inst, insert_braces)
-        out.start_line()
-        if not inst.parts[-1].properties.always_exits:
-            stack.flush(out)
-            if inst.parts[-1].properties.ends_with_eval_breaker:
-                out.emit("CHECK_EVAL_BREAKER();\n")
-            out.emit("DISPATCH();\n")
-        out.start_line()
-        out.emit("}")
-        out.emit("\n")
+            out.emit("#endif\n")
     outfile.write(FOOTER)
 
 

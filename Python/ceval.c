@@ -681,17 +681,214 @@ extern void _PyUOpPrint(const _PyUOpInstruction *uop);
  * so consume 3 units of C stack */
 #define PY_EVAL_C_STACK_UNITS 2
 
+#if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+#ifdef Py_STATS
+static _Thread_local int lastopcode = 0;
+#endif
+#ifdef LLTRACE
+static _Thread_local int lltrace = 0;
+#endif
+
+#include "opcode_targets.h"
+#include "generated_cases.c.h"
+
+TARGET(INSTRUMENTED_LINE)
+{
+    uint8_t opcode;
+    _Py_CODEUNIT *prev = frame->instr_ptr;
+    _Py_CODEUNIT *here = frame->instr_ptr = next_instr;
+    int original_opcode = 0;
+    if (tstate->tracing) {
+        PyCodeObject *code = _PyFrame_GetCode(frame);
+        int index = (int)(here - _PyCode_CODE(code));
+        original_opcode = code->_co_monitoring->lines->data[index*code->_co_monitoring->lines->bytes_per_entry];
+    }
+    else {
+        _PyFrame_SetStackPointer(frame, stack_pointer);
+        original_opcode = _Py_call_instrumentation_line(
+                tstate, frame, here, prev);
+        stack_pointer = _PyFrame_GetStackPointer(frame);
+        if (original_opcode < 0) {
+            next_instr = here+1;
+            JUMP_TO_LABEL(error);
+        }
+        next_instr = frame->instr_ptr;
+        if (next_instr != here) {
+            DISPATCH();
+        }
+    }
+    if (_PyOpcode_Caches[original_opcode]) {
+        _PyBinaryOpCache *cache = (_PyBinaryOpCache *)(next_instr+1);
+        /* Prevent the underlying instruction from specializing
+         * and overwriting the instrumentation. */
+        PAUSE_ADAPTIVE_COUNTER(cache->counter);
+    }
+    opcode = original_opcode;
+    DISPATCH_GOTO();
+}
+
+TARGET(UNKNOWN_OPCODE)
+{
+    uint8_t opcode = next_instr->op.code;
+    _PyErr_Format(tstate, PyExc_SystemError,
+                  "%U:%d: unknown opcode %d",
+                  _PyFrame_GetCode(frame)->co_filename,
+                  PyUnstable_InterpreterFrame_GetLine(frame),
+                  opcode);
+    JUMP_TO_LABEL(error);
+}
+
+LABEL(start_frame)
+{
+    if (_Py_EnterRecursivePy(tstate)) {
+        JUMP_TO_LABEL(exit_unwind);
+    }
+    next_instr = frame->instr_ptr;
+    JUMP_TO_LABEL(resume_frame);
+}
+
+LABEL(resume_frame)
+{
+    uint8_t opcode;
+    stack_pointer = _PyFrame_GetStackPointer(frame);
+    LLTRACE_RESUME_FRAME();
+#ifdef Py_DEBUG
+    assert(!_PyErr_Occurred(tstate));
+#endif
+    DISPATCH();
+}
+
+LABEL(pop_4_error)
+{
+    STACK_SHRINK(4);
+    JUMP_TO_LABEL(error);
+}
+
+LABEL(pop_3_error)
+{
+    STACK_SHRINK(3);
+    JUMP_TO_LABEL(error);
+}
+
+LABEL(pop_2_error)
+{
+    STACK_SHRINK(2);
+    JUMP_TO_LABEL(error);
+}
+
+LABEL(pop_1_error)
+{
+    STACK_SHRINK(1);
+    JUMP_TO_LABEL(error);
+}
+
+LABEL(error)
+{
+#ifdef NDEBUG
+    if (!_PyErr_Occurred(tstate)) {
+        _PyErr_SetString(tstate, PyExc_SystemError,
+                         "error return without exception set");
+    }
+#else
+    assert(_PyErr_Occurred(tstate));
+#endif
+    assert(frame->owner != FRAME_OWNED_BY_CSTACK);
+    if (!_PyFrame_IsIncomplete(frame)) {
+        PyFrameObject *f = _PyFrame_GetFrameObject(frame);
+        if (f != NULL) {
+            PyTraceBack_Here(f);
+        }
+    }
+    _PyEval_MonitorRaise(tstate, frame, next_instr-1);
+    JUMP_TO_LABEL(exception_unwind);
+}
+
+LABEL(exception_unwind)
+{
+    uint8_t opcode;
+    int offset = INSTR_OFFSET()-1;
+    int level, handler, lasti;
+    if (get_exception_handler(_PyFrame_GetCode(frame), offset, &level, &handler, &lasti) == 0) {
+        assert(_PyErr_Occurred(tstate));
+        PyObject **stackbase = _PyFrame_Stackbase(frame);
+        while (stack_pointer > stackbase) {
+            PyObject *o = POP();
+            Py_XDECREF(o);
+        }
+        assert(STACK_LEVEL() == 0);
+        _PyFrame_SetStackPointer(frame, stack_pointer);
+        monitor_unwind(tstate, frame, next_instr-1);
+        JUMP_TO_LABEL(exit_unwind);
+    }
+
+    assert(STACK_LEVEL() >= level);
+    PyObject **new_top = _PyFrame_Stackbase(frame) + level;
+    while (stack_pointer > new_top) {
+        PyObject *v = POP();
+        Py_XDECREF(v);
+    }
+    if (lasti) {
+        int frame_lasti = _PyInterpreterFrame_LASTI(frame);
+        PyObject *lasti_obj = PyLong_FromLong(frame_lasti);
+        if (lasti_obj == NULL) {
+            _PyFrame_SetStackPointer(frame, stack_pointer);
+            JUMP_TO_LABEL(exit_unwind);
+        }
+        PUSH(lasti_obj);
+    }
+
+    PyObject *exc = _PyErr_GetRaisedException(tstate);
+    PUSH(exc);
+    next_instr = _PyCode_CODE(_PyFrame_GetCode(frame)) + handler;
+
+    if (monitor_handled(tstate, frame, next_instr, exc) < 0) {
+        JUMP_TO_LABEL(exception_unwind);
+    }
+#ifdef LLTRACE
+    if (lltrace >= 5) {
+        lltrace_resume_frame(frame);
+    }
+#endif
+    DISPATCH();
+}
+
+LABEL(exit_unwind)
+{
+    assert(_PyErr_Occurred(tstate));
+    _Py_LeaveRecursiveCallPy(tstate);
+    assert(frame->owner != FRAME_OWNED_BY_CSTACK);
+    _PyInterpreterFrame *dying = frame;
+    frame = tstate->current_frame = dying->previous;
+    _PyEval_FrameClearAndPop(tstate, dying);
+    frame->return_offset = 0;
+    if (frame->owner == FRAME_OWNED_BY_CSTACK) {
+        tstate->current_frame = frame->previous;
+        tstate->c_recursion_remaining += PY_EVAL_C_STACK_UNITS;
+        return NULL;
+    }
+    JUMP_TO_LABEL(resume_with_error);
+}
+
+LABEL(resume_with_error)
+{
+    next_instr = frame->instr_ptr;
+    stack_pointer = _PyFrame_GetStackPointer(frame);
+    JUMP_TO_LABEL(error);
+}
+#endif /* Py_TAIL_CALL_INTERP */
+
 PyObject* _Py_HOT_FUNCTION
 _PyEval_EvalFrameDefault(PyThreadState *tstate, _PyInterpreterFrame *frame, int throwflag)
 {
     _Py_EnsureTstateNotNULL(tstate);
     CALL_STAT_INC(pyeval_calls);
 
-#if USE_COMPUTED_GOTOS
+#if USE_COMPUTED_GOTOS && (!defined(Py_TAIL_CALL_INTERP) || !Py_TAIL_CALL_INTERP)
 /* Import the static jump table */
 #include "opcode_targets.h"
 #endif
 
+#if !defined(Py_TAIL_CALL_INTERP) || !Py_TAIL_CALL_INTERP
 #ifdef Py_STATS
     int lastopcode = 0;
 #endif
@@ -699,6 +896,7 @@ _PyEval_EvalFrameDefault(PyThreadState *tstate, _PyInterpreterFrame *frame, int 
     int oparg;         /* Current opcode argument, if any */
 #ifdef LLTRACE
     int lltrace = 0;
+#endif
 #endif
 
     _PyInterpreterFrame  entry_frame;
@@ -727,22 +925,37 @@ _PyEval_EvalFrameDefault(PyThreadState *tstate, _PyInterpreterFrame *frame, int 
     if (_Py_EnterRecursiveCallTstate(tstate, "")) {
         tstate->c_recursion_remaining--;
         tstate->py_recursion_remaining--;
+#if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+        return _TAIL_CALL_exit_unwind(frame, NULL, tstate, NULL, 0);
+#else
         goto exit_unwind;
+#endif
     }
 
     /* support for generator.throw() */
     if (throwflag) {
         if (_Py_EnterRecursivePy(tstate)) {
+#if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            return _TAIL_CALL_exit_unwind(frame, NULL, tstate, NULL, 0);
+#else
             goto exit_unwind;
+#endif
         }
         /* Because this avoids the RESUME,
          * we need to update instrumentation */
         _Py_Instrument(_PyFrame_GetCode(frame), tstate->interp);
         monitor_throw(tstate, frame, frame->instr_ptr);
         /* TO DO -- Monitor throw entry. */
+#if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+        return _TAIL_CALL_resume_with_error(frame, NULL, tstate, NULL, 0);
+#else
         goto resume_with_error;
+#endif
     }
 
+#if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+    return _TAIL_CALL_start_frame(frame, NULL, tstate, NULL, 0);
+#else
     /* Local "register" variables.
      * These are cached values from the frame and code object.  */
     _Py_CODEUNIT *next_instr;
@@ -1120,6 +1333,7 @@ exit_to_trace:
 #endif  // _Py_JIT
 
 #endif // _Py_TIER2
+#endif /* !Py_TAIL_CALL_INTERP */
 
 }
 

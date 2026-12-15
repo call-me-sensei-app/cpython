@@ -70,12 +70,47 @@
 #define INSTRUCTION_STATS(op) ((void)0)
 #endif
 
-#if USE_COMPUTED_GOTOS
+#define TAIL_CALL_PARAMS \
+    _PyInterpreterFrame *frame, PyObject **stack_pointer, \
+    PyThreadState *tstate, _Py_CODEUNIT *next_instr, int oparg
+#define TAIL_CALL_ARGS frame, stack_pointer, tstate, next_instr, oparg
+
+#if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+#  if !defined(__has_attribute) || !__has_attribute(musttail) || !__has_attribute(preserve_none)
+#    error "Py_TAIL_CALL_INTERP requires compiler support for musttail and preserve_none"
+#  endif
+#  if defined(_Py_TIER2)
+#    error "Py_TAIL_CALL_INTERP is not compatible with _Py_TIER2 in CPython 3.13"
+#  endif
+#  define Py_MUSTTAIL __attribute__((musttail))
+#  define Py_PRESERVE_NONE_CC __attribute__((preserve_none))
+   Py_PRESERVE_NONE_CC typedef PyObject *(*py_tail_call_funcptr)(TAIL_CALL_PARAMS);
+#  define TARGET(op) Py_PRESERVE_NONE_CC static PyObject *_TAIL_CALL_##op(TAIL_CALL_PARAMS)
+#  define DISPATCH_GOTO() \
+       do { \
+           Py_MUSTTAIL return (INSTRUCTION_TABLE[opcode])(TAIL_CALL_ARGS); \
+       } while (0)
+#  define JUMP_TO_LABEL(name) \
+       do { \
+           Py_MUSTTAIL return (_TAIL_CALL_##name)(TAIL_CALL_ARGS); \
+       } while (0)
+#  define JUMP_TO_PREDICTED(name) \
+       do { \
+           Py_MUSTTAIL return (_TAIL_CALL_##name)(frame, stack_pointer, tstate, frame->instr_ptr, oparg); \
+       } while (0)
+#  define LABEL(name) TARGET(name)
+#elif USE_COMPUTED_GOTOS
 #  define TARGET(op) TARGET_##op:
 #  define DISPATCH_GOTO() goto *opcode_targets[opcode]
+#  define JUMP_TO_LABEL(name) goto name
+#  define JUMP_TO_PREDICTED(name) goto PREDICT_ID(name)
+#  define LABEL(name) name:
 #else
 #  define TARGET(op) case op: TARGET_##op:
 #  define DISPATCH_GOTO() goto dispatch_opcode
+#  define JUMP_TO_LABEL(name) goto name
+#  define JUMP_TO_PREDICTED(name) goto PREDICT_ID(name)
+#  define LABEL(name) name:
 #endif
 
 /* PRE_DISPATCH_GOTO() does lltrace if enabled. Normally a no-op */
@@ -87,13 +122,23 @@
 #endif
 
 #if LLTRACE
+#if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+#define LLTRACE_RESUME_FRAME() \
+do { \
+    lltrace = maybe_lltrace_resume_frame(frame, frame->previous, GLOBALS()); \
+    if (lltrace < 0) { \
+        JUMP_TO_LABEL(exit_unwind); \
+    } \
+} while (0)
+#else
 #define LLTRACE_RESUME_FRAME() \
 do { \
     lltrace = maybe_lltrace_resume_frame(frame, &entry_frame, GLOBALS()); \
     if (lltrace < 0) { \
-        goto exit_unwind; \
+        JUMP_TO_LABEL(exit_unwind); \
     } \
 } while (0)
+#endif
 #else
 #define LLTRACE_RESUME_FRAME() ((void)0)
 #endif
@@ -127,11 +172,11 @@ do { \
         (NEW_FRAME)->previous = frame;                  \
         frame = tstate->current_frame = (NEW_FRAME);     \
         CALL_STAT_INC(inlined_py_calls);                \
-        goto start_frame;                               \
+        JUMP_TO_LABEL(start_frame);                     \
     } while (0)
 
 // Use this instead of 'goto error' so Tier 2 can go to a different label
-#define GOTO_ERROR(LABEL) goto LABEL
+#define GOTO_ERROR(LABEL) JUMP_TO_LABEL(LABEL)
 
 #define CHECK_EVAL_BREAKER() \
     _Py_CHECK_EMSCRIPTEN_SIGNALS_PERIODICALLY(); \
@@ -201,7 +246,11 @@ GETITEM(PyObject *v, Py_ssize_t i) {
 */
 
 #define PREDICT_ID(op)          PRED_##op
+#if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+#define PREDICTED(op)           ((void)0)
+#else
 #define PREDICTED(op)           PREDICT_ID(op):
+#endif
 
 
 /* Stack manipulation macros */
@@ -266,7 +315,14 @@ GETITEM(PyObject *v, Py_ssize_t i) {
                                      GETLOCAL(i) = value; \
                                      Py_XDECREF(tmp); } while (0)
 
+#if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+#define GO_TO_INSTRUCTION(op) \
+    do { \
+        Py_MUSTTAIL return (_TAIL_CALL_INSTRUMENTED_BODY_##op)(frame, stack_pointer, tstate, frame->instr_ptr, oparg); \
+    } while (0)
+#else
 #define GO_TO_INSTRUCTION(op) goto PREDICT_ID(op)
+#endif
 
 #ifdef Py_STATS
 #define UPDATE_MISS_STATS(INSTNAME)                              \
@@ -282,13 +338,24 @@ GETITEM(PyObject *v, Py_ssize_t i) {
 #define UPDATE_MISS_STATS(INSTNAME) ((void)0)
 #endif
 
+#if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+#define DEOPT_IF(COND, INSTNAME)                                    \
+    if ((COND)) {                                                   \
+        /* This is only a single jump on release builds! */         \
+        UPDATE_MISS_STATS((INSTNAME));                              \
+        assert(_PyOpcode_Deopt[opcode] == (INSTNAME));              \
+        Py_MUSTTAIL return (_TAIL_CALL_##INSTNAME)(                 \
+            frame, stack_pointer, tstate, frame->instr_ptr, oparg); \
+    }
+#else
 #define DEOPT_IF(COND, INSTNAME)                            \
     if ((COND)) {                                           \
         /* This is only a single jump on release builds! */ \
         UPDATE_MISS_STATS((INSTNAME));                      \
         assert(_PyOpcode_Deopt[opcode] == (INSTNAME));      \
-        GO_TO_INSTRUCTION(INSTNAME);                        \
+        JUMP_TO_PREDICTED(INSTNAME);                        \
     }
+#endif
 
 
 #define GLOBALS() frame->f_globals
@@ -367,7 +434,7 @@ do { \
         stack_pointer = _PyFrame_GetStackPointer(frame); \
         if (next_instr == NULL) { \
             next_instr = (dest)+1; \
-            goto error; \
+            JUMP_TO_LABEL(error); \
         } \
     } \
 } while (0);

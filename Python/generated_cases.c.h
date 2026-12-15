@@ -10,6 +10,10 @@
 
 
         TARGET(BEFORE_ASYNC_WITH) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = BEFORE_ASYNC_WITH;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(BEFORE_ASYNC_WITH);
@@ -25,7 +29,7 @@
                                   "asynchronous context manager protocol",
                                   Py_TYPE(mgr)->tp_name);
                 }
-                goto error;
+                JUMP_TO_LABEL(error);
             }
             exit = _PyObject_LookupSpecial(mgr, &_Py_ID(__aexit__));
             if (exit == NULL) {
@@ -37,14 +41,14 @@
                                   Py_TYPE(mgr)->tp_name);
                 }
                 Py_DECREF(enter);
-                goto error;
+                JUMP_TO_LABEL(error);
             }
             Py_DECREF(mgr);
             res = PyObject_CallNoArgs(enter);
             Py_DECREF(enter);
             if (res == NULL) {
                 Py_DECREF(exit);
-                if (true) goto pop_1_error;
+                if (true) JUMP_TO_LABEL(pop_1_error);
             }
             stack_pointer[-1] = exit;
             stack_pointer[0] = res;
@@ -53,6 +57,10 @@
         }
 
         TARGET(BEFORE_WITH) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = BEFORE_WITH;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(BEFORE_WITH);
@@ -71,7 +79,7 @@
                                   "context manager protocol",
                                   Py_TYPE(mgr)->tp_name);
                 }
-                goto error;
+                JUMP_TO_LABEL(error);
             }
             exit = _PyObject_LookupSpecial(mgr, &_Py_ID(__exit__));
             if (exit == NULL) {
@@ -83,14 +91,14 @@
                                   Py_TYPE(mgr)->tp_name);
                 }
                 Py_DECREF(enter);
-                goto error;
+                JUMP_TO_LABEL(error);
             }
             Py_DECREF(mgr);
             res = PyObject_CallNoArgs(enter);
             Py_DECREF(enter);
             if (res == NULL) {
                 Py_DECREF(exit);
-                if (true) goto pop_1_error;
+                if (true) JUMP_TO_LABEL(pop_1_error);
             }
             stack_pointer[-1] = exit;
             stack_pointer[0] = res;
@@ -99,6 +107,10 @@
         }
 
         TARGET(BINARY_OP) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = BINARY_OP;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(BINARY_OP);
@@ -132,7 +144,7 @@
                 res = _PyEval_BinaryOps[oparg](lhs, rhs);
                 Py_DECREF(lhs);
                 Py_DECREF(rhs);
-                if (res == NULL) goto pop_2_error;
+                if (res == NULL) JUMP_TO_LABEL(pop_2_error);
             }
             stack_pointer[-2] = res;
             stack_pointer += -1;
@@ -140,6 +152,10 @@
         }
 
         TARGET(BINARY_OP_ADD_FLOAT) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = BINARY_OP_ADD_FLOAT;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(BINARY_OP_ADD_FLOAT);
@@ -169,6 +185,10 @@
         }
 
         TARGET(BINARY_OP_ADD_INT) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = BINARY_OP_ADD_INT;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(BINARY_OP_ADD_INT);
@@ -190,7 +210,7 @@
                 res = _PyLong_Add((PyLongObject *)left, (PyLongObject *)right);
                 _Py_DECREF_SPECIALIZED(right, (destructor)PyObject_Free);
                 _Py_DECREF_SPECIALIZED(left, (destructor)PyObject_Free);
-                if (res == NULL) goto pop_2_error;
+                if (res == NULL) JUMP_TO_LABEL(pop_2_error);
             }
             stack_pointer[-2] = res;
             stack_pointer += -1;
@@ -198,6 +218,10 @@
         }
 
         TARGET(BINARY_OP_ADD_UNICODE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = BINARY_OP_ADD_UNICODE;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(BINARY_OP_ADD_UNICODE);
@@ -219,7 +243,7 @@
                 res = PyUnicode_Concat(left, right);
                 _Py_DECREF_SPECIALIZED(left, _PyUnicode_ExactDealloc);
                 _Py_DECREF_SPECIALIZED(right, _PyUnicode_ExactDealloc);
-                if (res == NULL) goto pop_2_error;
+                if (res == NULL) JUMP_TO_LABEL(pop_2_error);
             }
             stack_pointer[-2] = res;
             stack_pointer += -1;
@@ -227,6 +251,10 @@
         }
 
         TARGET(BINARY_OP_INPLACE_ADD_UNICODE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = BINARY_OP_INPLACE_ADD_UNICODE;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(BINARY_OP_INPLACE_ADD_UNICODE);
@@ -262,7 +290,7 @@
                 _Py_DECREF_NO_DEALLOC(left);
                 PyUnicode_Append(target_local, right);
                 _Py_DECREF_SPECIALIZED(right, _PyUnicode_ExactDealloc);
-                if (*target_local == NULL) goto pop_2_error;
+                if (*target_local == NULL) JUMP_TO_LABEL(pop_2_error);
                 // The STORE_FAST is already done.
                 assert(next_instr->op.code == STORE_FAST);
                 SKIP_OVER(1);
@@ -272,6 +300,10 @@
         }
 
         TARGET(BINARY_OP_MULTIPLY_FLOAT) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = BINARY_OP_MULTIPLY_FLOAT;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(BINARY_OP_MULTIPLY_FLOAT);
@@ -301,6 +333,10 @@
         }
 
         TARGET(BINARY_OP_MULTIPLY_INT) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = BINARY_OP_MULTIPLY_INT;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(BINARY_OP_MULTIPLY_INT);
@@ -322,7 +358,7 @@
                 res = _PyLong_Multiply((PyLongObject *)left, (PyLongObject *)right);
                 _Py_DECREF_SPECIALIZED(right, (destructor)PyObject_Free);
                 _Py_DECREF_SPECIALIZED(left, (destructor)PyObject_Free);
-                if (res == NULL) goto pop_2_error;
+                if (res == NULL) JUMP_TO_LABEL(pop_2_error);
             }
             stack_pointer[-2] = res;
             stack_pointer += -1;
@@ -330,6 +366,10 @@
         }
 
         TARGET(BINARY_OP_SUBTRACT_FLOAT) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = BINARY_OP_SUBTRACT_FLOAT;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(BINARY_OP_SUBTRACT_FLOAT);
@@ -359,6 +399,10 @@
         }
 
         TARGET(BINARY_OP_SUBTRACT_INT) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = BINARY_OP_SUBTRACT_INT;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(BINARY_OP_SUBTRACT_INT);
@@ -380,7 +424,7 @@
                 res = _PyLong_Subtract((PyLongObject *)left, (PyLongObject *)right);
                 _Py_DECREF_SPECIALIZED(right, (destructor)PyObject_Free);
                 _Py_DECREF_SPECIALIZED(left, (destructor)PyObject_Free);
-                if (res == NULL) goto pop_2_error;
+                if (res == NULL) JUMP_TO_LABEL(pop_2_error);
             }
             stack_pointer[-2] = res;
             stack_pointer += -1;
@@ -388,6 +432,10 @@
         }
 
         TARGET(BINARY_SLICE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = BINARY_SLICE;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(BINARY_SLICE);
@@ -409,13 +457,17 @@
                 Py_DECREF(slice);
             }
             Py_DECREF(container);
-            if (res == NULL) goto pop_3_error;
+            if (res == NULL) JUMP_TO_LABEL(pop_3_error);
             stack_pointer[-3] = res;
             stack_pointer += -2;
             DISPATCH();
         }
 
         TARGET(BINARY_SUBSCR) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = BINARY_SUBSCR;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(BINARY_SUBSCR);
@@ -446,7 +498,7 @@
                 res = PyObject_GetItem(container, sub);
                 Py_DECREF(container);
                 Py_DECREF(sub);
-                if (res == NULL) goto pop_2_error;
+                if (res == NULL) JUMP_TO_LABEL(pop_2_error);
             }
             stack_pointer[-2] = res;
             stack_pointer += -1;
@@ -454,6 +506,10 @@
         }
 
         TARGET(BINARY_SUBSCR_DICT) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = BINARY_SUBSCR_DICT;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(BINARY_SUBSCR_DICT);
@@ -472,7 +528,7 @@
             }
             Py_DECREF(dict);
             Py_DECREF(sub);
-            if (rc <= 0) goto pop_2_error;
+            if (rc <= 0) JUMP_TO_LABEL(pop_2_error);
             // not found or error
             stack_pointer[-2] = res;
             stack_pointer += -1;
@@ -480,6 +536,10 @@
         }
 
         TARGET(BINARY_SUBSCR_GETITEM) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = BINARY_SUBSCR_GETITEM;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(BINARY_SUBSCR_GETITEM);
@@ -513,6 +573,10 @@
         }
 
         TARGET(BINARY_SUBSCR_LIST_INT) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = BINARY_SUBSCR_LIST_INT;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(BINARY_SUBSCR_LIST_INT);
@@ -541,6 +605,10 @@
         }
 
         TARGET(BINARY_SUBSCR_STR_INT) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = BINARY_SUBSCR_STR_INT;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(BINARY_SUBSCR_STR_INT);
@@ -569,6 +637,10 @@
         }
 
         TARGET(BINARY_SUBSCR_TUPLE_INT) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = BINARY_SUBSCR_TUPLE_INT;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(BINARY_SUBSCR_TUPLE_INT);
@@ -597,6 +669,10 @@
         }
 
         TARGET(BUILD_CONST_KEY_MAP) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = BUILD_CONST_KEY_MAP;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(BUILD_CONST_KEY_MAP);
@@ -614,13 +690,17 @@
                 Py_DECREF(values[_i]);
             }
             Py_DECREF(keys);
-            if (map == NULL) { stack_pointer += -1 - oparg; goto error; }
+            if (map == NULL) { stack_pointer += -1 - oparg; JUMP_TO_LABEL(error); }
             stack_pointer[-1 - oparg] = map;
             stack_pointer += -oparg;
             DISPATCH();
         }
 
         TARGET(BUILD_LIST) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = BUILD_LIST;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(BUILD_LIST);
@@ -628,13 +708,17 @@
             PyObject *list;
             values = &stack_pointer[-oparg];
             list = _PyList_FromArraySteal(values, oparg);
-            if (list == NULL) { stack_pointer += -oparg; goto error; }
+            if (list == NULL) { stack_pointer += -oparg; JUMP_TO_LABEL(error); }
             stack_pointer[-oparg] = list;
             stack_pointer += 1 - oparg;
             DISPATCH();
         }
 
         TARGET(BUILD_MAP) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = BUILD_MAP;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(BUILD_MAP);
@@ -648,13 +732,17 @@
             for (int _i = oparg*2; --_i >= 0;) {
                 Py_DECREF(values[_i]);
             }
-            if (map == NULL) { stack_pointer += -oparg*2; goto error; }
+            if (map == NULL) { stack_pointer += -oparg*2; JUMP_TO_LABEL(error); }
             stack_pointer[-oparg*2] = map;
             stack_pointer += 1 - oparg*2;
             DISPATCH();
         }
 
         TARGET(BUILD_SET) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = BUILD_SET;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(BUILD_SET);
@@ -663,7 +751,7 @@
             values = &stack_pointer[-oparg];
             set = PySet_New(NULL);
             if (set == NULL)
-            goto error;
+            JUMP_TO_LABEL(error);
             int err = 0;
             for (int i = 0; i < oparg; i++) {
                 PyObject *item = values[i];
@@ -673,7 +761,7 @@
             }
             if (err != 0) {
                 Py_DECREF(set);
-                if (true) { stack_pointer += -oparg; goto error; }
+                if (true) { stack_pointer += -oparg; JUMP_TO_LABEL(error); }
             }
             stack_pointer[-oparg] = set;
             stack_pointer += 1 - oparg;
@@ -681,6 +769,10 @@
         }
 
         TARGET(BUILD_SLICE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = BUILD_SLICE;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(BUILD_SLICE);
@@ -695,13 +787,17 @@
             Py_DECREF(start);
             Py_DECREF(stop);
             Py_XDECREF(step);
-            if (slice == NULL) { stack_pointer += -2 - ((oparg == 3) ? 1 : 0); goto error; }
+            if (slice == NULL) { stack_pointer += -2 - ((oparg == 3) ? 1 : 0); JUMP_TO_LABEL(error); }
             stack_pointer[-2 - ((oparg == 3) ? 1 : 0)] = slice;
             stack_pointer += -1 - ((oparg == 3) ? 1 : 0);
             DISPATCH();
         }
 
         TARGET(BUILD_STRING) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = BUILD_STRING;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(BUILD_STRING);
@@ -712,13 +808,17 @@
             for (int _i = oparg; --_i >= 0;) {
                 Py_DECREF(pieces[_i]);
             }
-            if (str == NULL) { stack_pointer += -oparg; goto error; }
+            if (str == NULL) { stack_pointer += -oparg; JUMP_TO_LABEL(error); }
             stack_pointer[-oparg] = str;
             stack_pointer += 1 - oparg;
             DISPATCH();
         }
 
         TARGET(BUILD_TUPLE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = BUILD_TUPLE;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(BUILD_TUPLE);
@@ -726,13 +826,17 @@
             PyObject *tup;
             values = &stack_pointer[-oparg];
             tup = _PyTuple_FromArraySteal(values, oparg);
-            if (tup == NULL) { stack_pointer += -oparg; goto error; }
+            if (tup == NULL) { stack_pointer += -oparg; JUMP_TO_LABEL(error); }
             stack_pointer[-oparg] = tup;
             stack_pointer += 1 - oparg;
             DISPATCH();
         }
 
         TARGET(CACHE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CACHE;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(CACHE);
@@ -742,6 +846,10 @@
         }
 
         TARGET(CALL) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CALL;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 4;
             INSTRUCTION_STATS(CALL);
@@ -804,7 +912,7 @@
                     // The frame has stolen all the arguments from the stack,
                     // so there is no need to clean them up.
                     if (new_frame == NULL) {
-                        goto error;
+                        JUMP_TO_LABEL(error);
                     }
                     frame->return_offset = (uint16_t)(next_instr - this_instr);
                     DISPATCH_INLINED(new_frame);
@@ -836,7 +944,7 @@
                 for (int i = 0; i < total_args; i++) {
                     Py_DECREF(args[i]);
                 }
-                if (res == NULL) { stack_pointer += -2 - oparg; goto error; }
+                if (res == NULL) { stack_pointer += -2 - oparg; JUMP_TO_LABEL(error); }
             }
             // _CHECK_PERIODIC
             {
@@ -846,8 +954,123 @@
             CHECK_EVAL_BREAKER();
             DISPATCH();
         }
+        #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+
+        TARGET(INSTRUMENTED_BODY_CALL) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = INSTRUMENTED_CALL;
+            (void)opcode;
+            #endif
+            frame->instr_ptr = next_instr;
+            next_instr += 4;
+            INSTRUCTION_STATS(INSTRUMENTED_CALL);
+            _Py_CODEUNIT *this_instr = next_instr - 4;
+            (void)this_instr;
+            PyObject **args;
+            PyObject *self_or_null;
+            PyObject *callable;
+            PyObject *res;
+            // _SPECIALIZE_CALL
+            args = &stack_pointer[-oparg];
+            self_or_null = stack_pointer[-1 - oparg];
+            callable = stack_pointer[-2 - oparg];
+            {
+                uint16_t counter = read_u16(&this_instr[1].cache);
+                (void)counter;
+                #if ENABLE_SPECIALIZATION
+                if (ADAPTIVE_COUNTER_TRIGGERS(counter)) {
+                    next_instr = this_instr;
+                    _Py_Specialize_Call(callable, next_instr, oparg + (self_or_null != NULL));
+                    DISPATCH_SAME_OPARG();
+                }
+                STAT_INC(CALL, deferred);
+                ADVANCE_ADAPTIVE_COUNTER(this_instr[1].counter);
+                #endif  /* ENABLE_SPECIALIZATION */
+            }
+            /* Skip 2 cache entries */
+            // _CALL
+            {
+                // oparg counts all of the args, but *not* self:
+                int total_args = oparg;
+                if (self_or_null != NULL) {
+                    args--;
+                    total_args++;
+                }
+                else if (Py_TYPE(callable) == &PyMethod_Type) {
+                    args--;
+                    total_args++;
+                    PyObject *self = ((PyMethodObject *)callable)->im_self;
+                    args[0] = Py_NewRef(self);
+                    PyObject *method = ((PyMethodObject *)callable)->im_func;
+                    args[-1] = Py_NewRef(method);
+                    Py_DECREF(callable);
+                    callable = method;
+                }
+                // Check if the call can be inlined or not
+                if (Py_TYPE(callable) == &PyFunction_Type &&
+                    tstate->interp->eval_frame == NULL &&
+                    ((PyFunctionObject *)callable)->vectorcall == _PyFunction_Vectorcall)
+                {
+                    int code_flags = ((PyCodeObject*)PyFunction_GET_CODE(callable))->co_flags;
+                    PyObject *locals = code_flags & CO_OPTIMIZED ? NULL : Py_NewRef(PyFunction_GET_GLOBALS(callable));
+                    _PyInterpreterFrame *new_frame = _PyEvalFramePushAndInit(
+                        tstate, (PyFunctionObject *)callable, locals,
+                        args, total_args, NULL
+                    );
+                    // Manipulate stack directly since we leave using DISPATCH_INLINED().
+                    STACK_SHRINK(oparg + 2);
+                    // The frame has stolen all the arguments from the stack,
+                    // so there is no need to clean them up.
+                    if (new_frame == NULL) {
+                        JUMP_TO_LABEL(error);
+                    }
+                    frame->return_offset = (uint16_t)(next_instr - this_instr);
+                    DISPATCH_INLINED(new_frame);
+                }
+                /* Callable is not a normal Python function */
+                res = PyObject_Vectorcall(
+                                      callable, args,
+                                      total_args | PY_VECTORCALL_ARGUMENTS_OFFSET,
+                                      NULL);
+                if (opcode == INSTRUMENTED_CALL) {
+                    PyObject *arg = total_args == 0 ?
+                    &_PyInstrumentation_MISSING : args[0];
+                    if (res == NULL) {
+                        _Py_call_instrumentation_exc2(
+                            tstate, PY_MONITORING_EVENT_C_RAISE,
+                            frame, this_instr, callable, arg);
+                    }
+                    else {
+                        int err = _Py_call_instrumentation_2args(
+                            tstate, PY_MONITORING_EVENT_C_RETURN,
+                            frame, this_instr, callable, arg);
+                        if (err < 0) {
+                            Py_CLEAR(res);
+                        }
+                    }
+                }
+                assert((res != NULL) ^ (_PyErr_Occurred(tstate) != NULL));
+                Py_DECREF(callable);
+                for (int i = 0; i < total_args; i++) {
+                    Py_DECREF(args[i]);
+                }
+                if (res == NULL) { stack_pointer += -2 - oparg; JUMP_TO_LABEL(error); }
+            }
+            // _CHECK_PERIODIC
+            {
+            }
+            stack_pointer[-2 - oparg] = res;
+            stack_pointer += -1 - oparg;
+            CHECK_EVAL_BREAKER();
+            DISPATCH();
+        }
+        #endif
 
         TARGET(CALL_ALLOC_AND_ENTER_INIT) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CALL_ALLOC_AND_ENTER_INIT;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             next_instr += 4;
             INSTRUCTION_STATS(CALL_ALLOC_AND_ENTER_INIT);
@@ -881,7 +1104,7 @@
             STAT_INC(CALL, hit);
             PyObject *self = _PyType_NewManagedObject(tp);
             if (self == NULL) {
-                goto error;
+                JUMP_TO_LABEL(error);
             }
             Py_DECREF(tp);
             _PyInterpreterFrame *shim = _PyFrame_PushTrampolineUnchecked(
@@ -909,10 +1132,14 @@
              * We don't check recursion depth here,
              * as it will be checked after start_frame */
             tstate->py_recursion_remaining--;
-            goto start_frame;
+            JUMP_TO_LABEL(start_frame)            ;
         }
 
         TARGET(CALL_BOUND_METHOD_EXACT_ARGS) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CALL_BOUND_METHOD_EXACT_ARGS;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             next_instr += 4;
             INSTRUCTION_STATS(CALL_BOUND_METHOD_EXACT_ARGS);
@@ -1008,6 +1235,10 @@
         }
 
         TARGET(CALL_BOUND_METHOD_GENERAL) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CALL_BOUND_METHOD_GENERAL;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             next_instr += 4;
             INSTRUCTION_STATS(CALL_BOUND_METHOD_GENERAL);
@@ -1073,7 +1304,7 @@
                 // so there is no need to clean them up.
                 stack_pointer += -2 - oparg;
                 if (new_frame == NULL) {
-                    goto error;
+                    JUMP_TO_LABEL(error);
                 }
             }
             // _SAVE_RETURN_OFFSET
@@ -1103,6 +1334,10 @@
         }
 
         TARGET(CALL_BUILTIN_CLASS) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CALL_BUILTIN_CLASS;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 4;
             INSTRUCTION_STATS(CALL_BUILTIN_CLASS);
@@ -1133,7 +1368,7 @@
                     Py_DECREF(args[i]);
                 }
                 Py_DECREF(tp);
-                if (res == NULL) { stack_pointer += -2 - oparg; goto error; }
+                if (res == NULL) { stack_pointer += -2 - oparg; JUMP_TO_LABEL(error); }
             }
             // _CHECK_PERIODIC
             {
@@ -1145,6 +1380,10 @@
         }
 
         TARGET(CALL_BUILTIN_FAST) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CALL_BUILTIN_FAST;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 4;
             INSTRUCTION_STATS(CALL_BUILTIN_FAST);
@@ -1181,7 +1420,7 @@
                     Py_DECREF(args[i]);
                 }
                 Py_DECREF(callable);
-                if (res == NULL) { stack_pointer += -2 - oparg; goto error; }
+                if (res == NULL) { stack_pointer += -2 - oparg; JUMP_TO_LABEL(error); }
             }
             // _CHECK_PERIODIC
             {
@@ -1193,6 +1432,10 @@
         }
 
         TARGET(CALL_BUILTIN_FAST_WITH_KEYWORDS) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CALL_BUILTIN_FAST_WITH_KEYWORDS;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 4;
             INSTRUCTION_STATS(CALL_BUILTIN_FAST_WITH_KEYWORDS);
@@ -1228,7 +1471,7 @@
                     Py_DECREF(args[i]);
                 }
                 Py_DECREF(callable);
-                if (res == NULL) { stack_pointer += -2 - oparg; goto error; }
+                if (res == NULL) { stack_pointer += -2 - oparg; JUMP_TO_LABEL(error); }
             }
             // _CHECK_PERIODIC
             {
@@ -1240,6 +1483,10 @@
         }
 
         TARGET(CALL_BUILTIN_O) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CALL_BUILTIN_O;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 4;
             INSTRUCTION_STATS(CALL_BUILTIN_O);
@@ -1275,7 +1522,7 @@
                 assert((res != NULL) ^ (_PyErr_Occurred(tstate) != NULL));
                 Py_DECREF(arg);
                 Py_DECREF(callable);
-                if (res == NULL) { stack_pointer += -2 - oparg; goto error; }
+                if (res == NULL) { stack_pointer += -2 - oparg; JUMP_TO_LABEL(error); }
             }
             // _CHECK_PERIODIC
             {
@@ -1287,6 +1534,10 @@
         }
 
         TARGET(CALL_FUNCTION_EX) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CALL_FUNCTION_EX;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(CALL_FUNCTION_EX);
@@ -1305,11 +1556,11 @@
             assert(kwargs == NULL || PyDict_CheckExact(kwargs));
             if (!PyTuple_CheckExact(callargs)) {
                 if (check_args_iterable(tstate, func, callargs) < 0) {
-                    goto error;
+                    JUMP_TO_LABEL(error);
                 }
                 PyObject *tuple = PySequence_Tuple(callargs);
                 if (tuple == NULL) {
-                    goto error;
+                    JUMP_TO_LABEL(error);
                 }
                 Py_SETREF(callargs, tuple);
             }
@@ -1321,7 +1572,7 @@
                 int err = _Py_call_instrumentation_2args(
                     tstate, PY_MONITORING_EVENT_CALL,
                     frame, this_instr, func, arg);
-                if (err) goto error;
+                if (err) JUMP_TO_LABEL(error);
                 result = PyObject_Call(func, callargs, kwargs);
                 if (!PyFunction_Check(func) && !PyMethod_Check(func)) {
                     if (result == NULL) {
@@ -1353,7 +1604,7 @@
                     // Need to manually shrink the stack since we exit with DISPATCH_INLINED.
                     STACK_SHRINK(oparg + 3);
                     if (new_frame == NULL) {
-                        goto error;
+                        JUMP_TO_LABEL(error);
                     }
                     assert(next_instr - this_instr == 1);
                     frame->return_offset = 1;
@@ -1365,14 +1616,109 @@
             Py_DECREF(callargs);
             Py_XDECREF(kwargs);
             assert(PEEK(2 + (oparg & 1)) == NULL);
-            if (result == NULL) { stack_pointer += -3 - (oparg & 1); goto error; }
+            if (result == NULL) { stack_pointer += -3 - (oparg & 1); JUMP_TO_LABEL(error); }
             stack_pointer[-3 - (oparg & 1)] = result;
             stack_pointer += -2 - (oparg & 1);
             CHECK_EVAL_BREAKER();
             DISPATCH();
         }
+        #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+
+        TARGET(INSTRUMENTED_BODY_CALL_FUNCTION_EX) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = INSTRUMENTED_CALL_FUNCTION_EX;
+            (void)opcode;
+            #endif
+            frame->instr_ptr = next_instr;
+            next_instr += 1;
+            INSTRUCTION_STATS(INSTRUMENTED_CALL_FUNCTION_EX);
+            _Py_CODEUNIT *this_instr = next_instr - 1;
+            (void)this_instr;
+            PyObject *kwargs = NULL;
+            PyObject *callargs;
+            PyObject *func;
+            PyObject *result;
+            if (oparg & 1) { kwargs = stack_pointer[-(oparg & 1)]; }
+            callargs = stack_pointer[-1 - (oparg & 1)];
+            func = stack_pointer[-3 - (oparg & 1)];
+            // DICT_MERGE is called before this opcode if there are kwargs.
+            // It converts all dict subtypes in kwargs into regular dicts.
+            assert(kwargs == NULL || PyDict_CheckExact(kwargs));
+            if (!PyTuple_CheckExact(callargs)) {
+                if (check_args_iterable(tstate, func, callargs) < 0) {
+                    JUMP_TO_LABEL(error);
+                }
+                PyObject *tuple = PySequence_Tuple(callargs);
+                if (tuple == NULL) {
+                    JUMP_TO_LABEL(error);
+                }
+                Py_SETREF(callargs, tuple);
+            }
+            assert(PyTuple_CheckExact(callargs));
+            EVAL_CALL_STAT_INC_IF_FUNCTION(EVAL_CALL_FUNCTION_EX, func);
+            if (opcode == INSTRUMENTED_CALL_FUNCTION_EX) {
+                PyObject *arg = PyTuple_GET_SIZE(callargs) > 0 ?
+                PyTuple_GET_ITEM(callargs, 0) : &_PyInstrumentation_MISSING;
+                int err = _Py_call_instrumentation_2args(
+                    tstate, PY_MONITORING_EVENT_CALL,
+                    frame, this_instr, func, arg);
+                if (err) JUMP_TO_LABEL(error);
+                result = PyObject_Call(func, callargs, kwargs);
+                if (!PyFunction_Check(func) && !PyMethod_Check(func)) {
+                    if (result == NULL) {
+                        _Py_call_instrumentation_exc2(
+                            tstate, PY_MONITORING_EVENT_C_RAISE,
+                            frame, this_instr, func, arg);
+                    }
+                    else {
+                        int err = _Py_call_instrumentation_2args(
+                            tstate, PY_MONITORING_EVENT_C_RETURN,
+                            frame, this_instr, func, arg);
+                        if (err < 0) {
+                            Py_CLEAR(result);
+                        }
+                    }
+                }
+            }
+            else {
+                if (Py_TYPE(func) == &PyFunction_Type &&
+                    tstate->interp->eval_frame == NULL &&
+                    ((PyFunctionObject *)func)->vectorcall == _PyFunction_Vectorcall) {
+                    assert(PyTuple_CheckExact(callargs));
+                    Py_ssize_t nargs = PyTuple_GET_SIZE(callargs);
+                    int code_flags = ((PyCodeObject *)PyFunction_GET_CODE(func))->co_flags;
+                    PyObject *locals = code_flags & CO_OPTIMIZED ? NULL : Py_NewRef(PyFunction_GET_GLOBALS(func));
+                    _PyInterpreterFrame *new_frame = _PyEvalFramePushAndInit_Ex(tstate,
+                        (PyFunctionObject *)func, locals,
+                        nargs, callargs, kwargs);
+                    // Need to manually shrink the stack since we exit with DISPATCH_INLINED.
+                    STACK_SHRINK(oparg + 3);
+                    if (new_frame == NULL) {
+                        JUMP_TO_LABEL(error);
+                    }
+                    assert(next_instr - this_instr == 1);
+                    frame->return_offset = 1;
+                    DISPATCH_INLINED(new_frame);
+                }
+                result = PyObject_Call(func, callargs, kwargs);
+            }
+            Py_DECREF(func);
+            Py_DECREF(callargs);
+            Py_XDECREF(kwargs);
+            assert(PEEK(2 + (oparg & 1)) == NULL);
+            if (result == NULL) { stack_pointer += -3 - (oparg & 1); JUMP_TO_LABEL(error); }
+            stack_pointer[-3 - (oparg & 1)] = result;
+            stack_pointer += -2 - (oparg & 1);
+            CHECK_EVAL_BREAKER();
+            DISPATCH();
+        }
+        #endif
 
         TARGET(CALL_INTRINSIC_1) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CALL_INTRINSIC_1;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(CALL_INTRINSIC_1);
@@ -1382,12 +1728,16 @@
             assert(oparg <= MAX_INTRINSIC_1);
             res = _PyIntrinsics_UnaryFunctions[oparg].func(tstate, value);
             Py_DECREF(value);
-            if (res == NULL) goto pop_1_error;
+            if (res == NULL) JUMP_TO_LABEL(pop_1_error);
             stack_pointer[-1] = res;
             DISPATCH();
         }
 
         TARGET(CALL_INTRINSIC_2) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CALL_INTRINSIC_2;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(CALL_INTRINSIC_2);
@@ -1400,13 +1750,17 @@
             res = _PyIntrinsics_BinaryFunctions[oparg].func(tstate, value2, value1);
             Py_DECREF(value2);
             Py_DECREF(value1);
-            if (res == NULL) goto pop_2_error;
+            if (res == NULL) JUMP_TO_LABEL(pop_2_error);
             stack_pointer[-2] = res;
             stack_pointer += -1;
             DISPATCH();
         }
 
         TARGET(CALL_ISINSTANCE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CALL_ISINSTANCE;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 4;
             INSTRUCTION_STATS(CALL_ISINSTANCE);
@@ -1434,7 +1788,7 @@
             PyObject *inst = args[0];
             int retval = PyObject_IsInstance(inst, cls);
             if (retval < 0) {
-                goto error;
+                JUMP_TO_LABEL(error);
             }
             res = PyBool_FromLong(retval);
             assert((res != NULL) ^ (_PyErr_Occurred(tstate) != NULL));
@@ -1450,6 +1804,10 @@
         }
 
         TARGET(CALL_KW) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CALL_KW;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(CALL_KW);
@@ -1499,7 +1857,7 @@
                 // The frame has stolen all the arguments from the stack,
                 // so there is no need to clean them up.
                 if (new_frame == NULL) {
-                    goto error;
+                    JUMP_TO_LABEL(error);
                 }
                 assert(next_instr - this_instr == 1);
                 frame->return_offset = 1;
@@ -1533,14 +1891,114 @@
             for (int i = 0; i < total_args; i++) {
                 Py_DECREF(args[i]);
             }
-            if (res == NULL) { stack_pointer += -3 - oparg; goto error; }
+            if (res == NULL) { stack_pointer += -3 - oparg; JUMP_TO_LABEL(error); }
             stack_pointer[-3 - oparg] = res;
             stack_pointer += -2 - oparg;
             CHECK_EVAL_BREAKER();
             DISPATCH();
         }
+        #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+
+        TARGET(INSTRUMENTED_BODY_CALL_KW) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = INSTRUMENTED_CALL_KW;
+            (void)opcode;
+            #endif
+            frame->instr_ptr = next_instr;
+            next_instr += 1;
+            INSTRUCTION_STATS(INSTRUMENTED_CALL_KW);
+            _Py_CODEUNIT *this_instr = next_instr - 1;
+            (void)this_instr;
+            PyObject *kwnames;
+            PyObject **args;
+            PyObject *self_or_null;
+            PyObject *callable;
+            PyObject *res;
+            kwnames = stack_pointer[-1];
+            args = &stack_pointer[-1 - oparg];
+            self_or_null = stack_pointer[-2 - oparg];
+            callable = stack_pointer[-3 - oparg];
+            // oparg counts all of the args, but *not* self:
+            int total_args = oparg;
+            if (self_or_null != NULL) {
+                args--;
+                total_args++;
+            }
+            if (self_or_null == NULL && Py_TYPE(callable) == &PyMethod_Type) {
+                args--;
+                total_args++;
+                PyObject *self = ((PyMethodObject *)callable)->im_self;
+                args[0] = Py_NewRef(self);
+                PyObject *method = ((PyMethodObject *)callable)->im_func;
+                args[-1] = Py_NewRef(method);
+                Py_DECREF(callable);
+                callable = method;
+            }
+            int positional_args = total_args - (int)PyTuple_GET_SIZE(kwnames);
+            // Check if the call can be inlined or not
+            if (Py_TYPE(callable) == &PyFunction_Type &&
+                tstate->interp->eval_frame == NULL &&
+                ((PyFunctionObject *)callable)->vectorcall == _PyFunction_Vectorcall)
+            {
+                int code_flags = ((PyCodeObject*)PyFunction_GET_CODE(callable))->co_flags;
+                PyObject *locals = code_flags & CO_OPTIMIZED ? NULL : Py_NewRef(PyFunction_GET_GLOBALS(callable));
+                _PyInterpreterFrame *new_frame = _PyEvalFramePushAndInit(
+                    tstate, (PyFunctionObject *)callable, locals,
+                    args, positional_args, kwnames
+                );
+                Py_DECREF(kwnames);
+                // Manipulate stack directly since we leave using DISPATCH_INLINED().
+                STACK_SHRINK(oparg + 3);
+                // The frame has stolen all the arguments from the stack,
+                // so there is no need to clean them up.
+                if (new_frame == NULL) {
+                    JUMP_TO_LABEL(error);
+                }
+                assert(next_instr - this_instr == 1);
+                frame->return_offset = 1;
+                DISPATCH_INLINED(new_frame);
+            }
+            /* Callable is not a normal Python function */
+            res = PyObject_Vectorcall(
+                                      callable, args,
+                                      positional_args | PY_VECTORCALL_ARGUMENTS_OFFSET,
+                                      kwnames);
+            if (opcode == INSTRUMENTED_CALL_KW) {
+                PyObject *arg = total_args == 0 ?
+                &_PyInstrumentation_MISSING : args[0];
+                if (res == NULL) {
+                    _Py_call_instrumentation_exc2(
+                        tstate, PY_MONITORING_EVENT_C_RAISE,
+                        frame, this_instr, callable, arg);
+                }
+                else {
+                    int err = _Py_call_instrumentation_2args(
+                        tstate, PY_MONITORING_EVENT_C_RETURN,
+                        frame, this_instr, callable, arg);
+                    if (err < 0) {
+                        Py_CLEAR(res);
+                    }
+                }
+            }
+            Py_DECREF(kwnames);
+            assert((res != NULL) ^ (_PyErr_Occurred(tstate) != NULL));
+            Py_DECREF(callable);
+            for (int i = 0; i < total_args; i++) {
+                Py_DECREF(args[i]);
+            }
+            if (res == NULL) { stack_pointer += -3 - oparg; JUMP_TO_LABEL(error); }
+            stack_pointer[-3 - oparg] = res;
+            stack_pointer += -2 - oparg;
+            CHECK_EVAL_BREAKER();
+            DISPATCH();
+        }
+        #endif
 
         TARGET(CALL_LEN) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CALL_LEN;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 4;
             INSTRUCTION_STATS(CALL_LEN);
@@ -1567,7 +2025,7 @@
             PyObject *arg = args[0];
             Py_ssize_t len_i = PyObject_Length(arg);
             if (len_i < 0) {
-                goto error;
+                JUMP_TO_LABEL(error);
             }
             res = PyLong_FromSsize_t(len_i);
             assert((res != NULL) ^ (_PyErr_Occurred(tstate) != NULL));
@@ -1582,6 +2040,10 @@
         }
 
         TARGET(CALL_LIST_APPEND) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CALL_LIST_APPEND;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 4;
             INSTRUCTION_STATS(CALL_LIST_APPEND);
@@ -1601,7 +2063,7 @@
             DEOPT_IF(!PyList_Check(self), CALL);
             STAT_INC(CALL, hit);
             if (_PyList_AppendTakeRef((PyListObject *)self, arg) < 0) {
-                goto pop_1_error;  // Since arg is DECREF'ed already
+                JUMP_TO_LABEL(pop_1_error)            ;  // Since arg is DECREF'ed already
             }
             Py_DECREF(self);
             Py_DECREF(callable);
@@ -1613,6 +2075,10 @@
         }
 
         TARGET(CALL_METHOD_DESCRIPTOR_FAST) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CALL_METHOD_DESCRIPTOR_FAST;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 4;
             INSTRUCTION_STATS(CALL_METHOD_DESCRIPTOR_FAST);
@@ -1653,7 +2119,7 @@
                     Py_DECREF(args[i]);
                 }
                 Py_DECREF(callable);
-                if (res == NULL) { stack_pointer += -2 - oparg; goto error; }
+                if (res == NULL) { stack_pointer += -2 - oparg; JUMP_TO_LABEL(error); }
             }
             // _CHECK_PERIODIC
             {
@@ -1665,6 +2131,10 @@
         }
 
         TARGET(CALL_METHOD_DESCRIPTOR_FAST_WITH_KEYWORDS) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CALL_METHOD_DESCRIPTOR_FAST_WITH_KEYWORDS;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 4;
             INSTRUCTION_STATS(CALL_METHOD_DESCRIPTOR_FAST_WITH_KEYWORDS);
@@ -1705,7 +2175,7 @@
                     Py_DECREF(args[i]);
                 }
                 Py_DECREF(callable);
-                if (res == NULL) { stack_pointer += -2 - oparg; goto error; }
+                if (res == NULL) { stack_pointer += -2 - oparg; JUMP_TO_LABEL(error); }
             }
             // _CHECK_PERIODIC
             {
@@ -1717,6 +2187,10 @@
         }
 
         TARGET(CALL_METHOD_DESCRIPTOR_NOARGS) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CALL_METHOD_DESCRIPTOR_NOARGS;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 4;
             INSTRUCTION_STATS(CALL_METHOD_DESCRIPTOR_NOARGS);
@@ -1755,7 +2229,7 @@
                 assert((res != NULL) ^ (_PyErr_Occurred(tstate) != NULL));
                 Py_DECREF(self);
                 Py_DECREF(callable);
-                if (res == NULL) { stack_pointer += -2 - oparg; goto error; }
+                if (res == NULL) { stack_pointer += -2 - oparg; JUMP_TO_LABEL(error); }
             }
             // _CHECK_PERIODIC
             {
@@ -1767,6 +2241,10 @@
         }
 
         TARGET(CALL_METHOD_DESCRIPTOR_O) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CALL_METHOD_DESCRIPTOR_O;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 4;
             INSTRUCTION_STATS(CALL_METHOD_DESCRIPTOR_O);
@@ -1806,7 +2284,7 @@
                 Py_DECREF(self);
                 Py_DECREF(arg);
                 Py_DECREF(callable);
-                if (res == NULL) { stack_pointer += -2 - oparg; goto error; }
+                if (res == NULL) { stack_pointer += -2 - oparg; JUMP_TO_LABEL(error); }
             }
             // _CHECK_PERIODIC
             {
@@ -1818,6 +2296,10 @@
         }
 
         TARGET(CALL_NON_PY_GENERAL) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CALL_NON_PY_GENERAL;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 4;
             INSTRUCTION_STATS(CALL_NON_PY_GENERAL);
@@ -1856,7 +2338,7 @@
                 for (int i = 0; i < total_args; i++) {
                     Py_DECREF(args[i]);
                 }
-                if (res == NULL) { stack_pointer += -2 - oparg; goto error; }
+                if (res == NULL) { stack_pointer += -2 - oparg; JUMP_TO_LABEL(error); }
             }
             // _CHECK_PERIODIC
             {
@@ -1868,6 +2350,10 @@
         }
 
         TARGET(CALL_PY_EXACT_ARGS) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CALL_PY_EXACT_ARGS;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             next_instr += 4;
             INSTRUCTION_STATS(CALL_PY_EXACT_ARGS);
@@ -1944,6 +2430,10 @@
         }
 
         TARGET(CALL_PY_GENERAL) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CALL_PY_GENERAL;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             next_instr += 4;
             INSTRUCTION_STATS(CALL_PY_GENERAL);
@@ -1990,7 +2480,7 @@
                 // so there is no need to clean them up.
                 stack_pointer += -2 - oparg;
                 if (new_frame == NULL) {
-                    goto error;
+                    JUMP_TO_LABEL(error);
                 }
             }
             // _SAVE_RETURN_OFFSET
@@ -2020,6 +2510,10 @@
         }
 
         TARGET(CALL_STR_1) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CALL_STR_1;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 4;
             INSTRUCTION_STATS(CALL_STR_1);
@@ -2041,7 +2535,7 @@
                 STAT_INC(CALL, hit);
                 res = PyObject_Str(arg);
                 Py_DECREF(arg);
-                if (res == NULL) goto pop_3_error;
+                if (res == NULL) JUMP_TO_LABEL(pop_3_error);
             }
             // _CHECK_PERIODIC
             {
@@ -2053,6 +2547,10 @@
         }
 
         TARGET(CALL_TUPLE_1) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CALL_TUPLE_1;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 4;
             INSTRUCTION_STATS(CALL_TUPLE_1);
@@ -2074,7 +2572,7 @@
                 STAT_INC(CALL, hit);
                 res = PySequence_Tuple(arg);
                 Py_DECREF(arg);
-                if (res == NULL) goto pop_3_error;
+                if (res == NULL) JUMP_TO_LABEL(pop_3_error);
             }
             // _CHECK_PERIODIC
             {
@@ -2086,6 +2584,10 @@
         }
 
         TARGET(CALL_TYPE_1) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CALL_TYPE_1;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 4;
             INSTRUCTION_STATS(CALL_TYPE_1);
@@ -2111,6 +2613,10 @@
         }
 
         TARGET(CHECK_EG_MATCH) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CHECK_EG_MATCH;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(CHECK_EG_MATCH);
@@ -2123,7 +2629,7 @@
             if (_PyEval_CheckExceptStarTypeValid(tstate, match_type) < 0) {
                 Py_DECREF(exc_value);
                 Py_DECREF(match_type);
-                if (true) goto pop_2_error;
+                if (true) JUMP_TO_LABEL(pop_2_error);
             }
             match = NULL;
             rest = NULL;
@@ -2131,9 +2637,9 @@
                 &match, &rest);
             Py_DECREF(exc_value);
             Py_DECREF(match_type);
-            if (res < 0) goto pop_2_error;
+            if (res < 0) JUMP_TO_LABEL(pop_2_error);
             assert((match == NULL) == (rest == NULL));
-            if (match == NULL) goto pop_2_error;
+            if (match == NULL) JUMP_TO_LABEL(pop_2_error);
             if (!Py_IsNone(match)) {
                 PyErr_SetHandledException(match);
             }
@@ -2143,6 +2649,10 @@
         }
 
         TARGET(CHECK_EXC_MATCH) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CHECK_EXC_MATCH;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(CHECK_EXC_MATCH);
@@ -2154,7 +2664,7 @@
             assert(PyExceptionInstance_Check(left));
             if (_PyEval_CheckExceptTypeValid(tstate, right) < 0) {
                 Py_DECREF(right);
-                if (true) goto pop_1_error;
+                if (true) JUMP_TO_LABEL(pop_1_error);
             }
             int res = PyErr_GivenExceptionMatches(left, right);
             Py_DECREF(right);
@@ -2164,6 +2674,10 @@
         }
 
         TARGET(CLEANUP_THROW) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CLEANUP_THROW;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             (void)this_instr;
             next_instr += 1;
@@ -2188,7 +2702,7 @@
             else {
                 _PyErr_SetRaisedException(tstate, Py_NewRef(exc_value));
                 monitor_reraise(tstate, frame, this_instr);
-                goto exception_unwind;
+                JUMP_TO_LABEL(exception_unwind)                 ;
             }
             stack_pointer[-3] = none;
             stack_pointer[-2] = value;
@@ -2197,6 +2711,10 @@
         }
 
         TARGET(COMPARE_OP) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = COMPARE_OP;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(COMPARE_OP);
@@ -2228,11 +2746,11 @@
                 res = PyObject_RichCompare(left, right, oparg >> 5);
                 Py_DECREF(left);
                 Py_DECREF(right);
-                if (res == NULL) goto pop_2_error;
+                if (res == NULL) JUMP_TO_LABEL(pop_2_error);
                 if (oparg & 16) {
                     int res_bool = PyObject_IsTrue(res);
                     Py_DECREF(res);
-                    if (res_bool < 0) goto pop_2_error;
+                    if (res_bool < 0) JUMP_TO_LABEL(pop_2_error);
                     res = res_bool ? Py_True : Py_False;
                 }
             }
@@ -2242,6 +2760,10 @@
         }
 
         TARGET(COMPARE_OP_FLOAT) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = COMPARE_OP_FLOAT;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(COMPARE_OP_FLOAT);
@@ -2275,6 +2797,10 @@
         }
 
         TARGET(COMPARE_OP_INT) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = COMPARE_OP_INT;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(COMPARE_OP_INT);
@@ -2312,6 +2838,10 @@
         }
 
         TARGET(COMPARE_OP_STR) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = COMPARE_OP_STR;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(COMPARE_OP_STR);
@@ -2346,6 +2876,10 @@
         }
 
         TARGET(CONTAINS_OP) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CONTAINS_OP;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(CONTAINS_OP);
@@ -2376,7 +2910,7 @@
                 int res = PySequence_Contains(right, left);
                 Py_DECREF(left);
                 Py_DECREF(right);
-                if (res < 0) goto pop_2_error;
+                if (res < 0) JUMP_TO_LABEL(pop_2_error);
                 b = (res ^ oparg) ? Py_True : Py_False;
             }
             stack_pointer[-2] = b;
@@ -2385,6 +2919,10 @@
         }
 
         TARGET(CONTAINS_OP_DICT) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CONTAINS_OP_DICT;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(CONTAINS_OP_DICT);
@@ -2400,7 +2938,7 @@
             int res = PyDict_Contains(right, left);
             Py_DECREF(left);
             Py_DECREF(right);
-            if (res < 0) goto pop_2_error;
+            if (res < 0) JUMP_TO_LABEL(pop_2_error);
             b = (res ^ oparg) ? Py_True : Py_False;
             stack_pointer[-2] = b;
             stack_pointer += -1;
@@ -2408,6 +2946,10 @@
         }
 
         TARGET(CONTAINS_OP_SET) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CONTAINS_OP_SET;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(CONTAINS_OP_SET);
@@ -2424,7 +2966,7 @@
             int res = _PySet_Contains((PySetObject *)right, left);
             Py_DECREF(left);
             Py_DECREF(right);
-            if (res < 0) goto pop_2_error;
+            if (res < 0) JUMP_TO_LABEL(pop_2_error);
             b = (res ^ oparg) ? Py_True : Py_False;
             stack_pointer[-2] = b;
             stack_pointer += -1;
@@ -2432,6 +2974,10 @@
         }
 
         TARGET(CONVERT_VALUE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = CONVERT_VALUE;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(CONVERT_VALUE);
@@ -2443,12 +2989,16 @@
             conv_fn = _PyEval_ConversionFuncs[oparg];
             result = conv_fn(value);
             Py_DECREF(value);
-            if (result == NULL) goto pop_1_error;
+            if (result == NULL) JUMP_TO_LABEL(pop_1_error);
             stack_pointer[-1] = result;
             DISPATCH();
         }
 
         TARGET(COPY) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = COPY;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(COPY);
@@ -2463,6 +3013,10 @@
         }
 
         TARGET(COPY_FREE_VARS) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = COPY_FREE_VARS;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(COPY_FREE_VARS);
@@ -2480,6 +3034,10 @@
         }
 
         TARGET(DELETE_ATTR) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = DELETE_ATTR;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(DELETE_ATTR);
@@ -2488,12 +3046,16 @@
             PyObject *name = GETITEM(FRAME_CO_NAMES, oparg);
             int err = PyObject_DelAttr(owner, name);
             Py_DECREF(owner);
-            if (err) goto pop_1_error;
+            if (err) JUMP_TO_LABEL(pop_1_error);
             stack_pointer += -1;
             DISPATCH();
         }
 
         TARGET(DELETE_DEREF) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = DELETE_DEREF;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(DELETE_DEREF);
@@ -2503,13 +3065,17 @@
             PyObject *oldobj = PyCell_SwapTakeRef((PyCellObject *)cell, NULL);
             if (oldobj == NULL) {
                 _PyEval_FormatExcUnbound(tstate, _PyFrame_GetCode(frame), oparg);
-                goto error;
+                JUMP_TO_LABEL(error);
             }
             Py_DECREF(oldobj);
             DISPATCH();
         }
 
         TARGET(DELETE_FAST) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = DELETE_FAST;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(DELETE_FAST);
@@ -2519,13 +3085,17 @@
                     UNBOUNDLOCAL_ERROR_MSG,
                     PyTuple_GetItem(_PyFrame_GetCode(frame)->co_localsplusnames, oparg)
                 );
-                if (1) goto error;
+                if (1) JUMP_TO_LABEL(error);
             }
             SETLOCAL(oparg, NULL);
             DISPATCH();
         }
 
         TARGET(DELETE_GLOBAL) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = DELETE_GLOBAL;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(DELETE_GLOBAL);
@@ -2533,17 +3103,21 @@
             int err = PyDict_Pop(GLOBALS(), name, NULL);
             // Can't use ERROR_IF here.
             if (err < 0) {
-                goto error;
+                JUMP_TO_LABEL(error);
             }
             if (err == 0) {
                 _PyEval_FormatExcCheckArg(tstate, PyExc_NameError,
                     NAME_ERROR_MSG, name);
-                goto error;
+                JUMP_TO_LABEL(error);
             }
             DISPATCH();
         }
 
         TARGET(DELETE_NAME) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = DELETE_NAME;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(DELETE_NAME);
@@ -2553,7 +3127,7 @@
             if (ns == NULL) {
                 _PyErr_Format(tstate, PyExc_SystemError,
                               "no locals when deleting %R", name);
-                goto error;
+                JUMP_TO_LABEL(error);
             }
             err = PyObject_DelItem(ns, name);
             // Can't use ERROR_IF here.
@@ -2561,12 +3135,16 @@
                 _PyEval_FormatExcCheckArg(tstate, PyExc_NameError,
                     NAME_ERROR_MSG,
                     name);
-                goto error;
+                JUMP_TO_LABEL(error);
             }
             DISPATCH();
         }
 
         TARGET(DELETE_SUBSCR) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = DELETE_SUBSCR;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(DELETE_SUBSCR);
@@ -2578,12 +3156,16 @@
             int err = PyObject_DelItem(container, sub);
             Py_DECREF(container);
             Py_DECREF(sub);
-            if (err) goto pop_2_error;
+            if (err) JUMP_TO_LABEL(pop_2_error);
             stack_pointer += -2;
             DISPATCH();
         }
 
         TARGET(DICT_MERGE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = DICT_MERGE;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(DICT_MERGE);
@@ -2596,7 +3178,7 @@
             if (_PyDict_MergeEx(dict, update, 2) < 0) {
                 _PyEval_FormatKwargsError(tstate, callable, update);
                 Py_DECREF(update);
-                if (true) goto pop_1_error;
+                if (true) JUMP_TO_LABEL(pop_1_error);
             }
             Py_DECREF(update);
             stack_pointer += -1;
@@ -2604,6 +3186,10 @@
         }
 
         TARGET(DICT_UPDATE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = DICT_UPDATE;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(DICT_UPDATE);
@@ -2618,7 +3204,7 @@
                                   Py_TYPE(update)->tp_name);
                 }
                 Py_DECREF(update);
-                if (true) goto pop_1_error;
+                if (true) JUMP_TO_LABEL(pop_1_error);
             }
             Py_DECREF(update);
             stack_pointer += -1;
@@ -2626,6 +3212,10 @@
         }
 
         TARGET(END_ASYNC_FOR) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = END_ASYNC_FOR;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             (void)this_instr;
             next_instr += 1;
@@ -2643,13 +3233,17 @@
                 Py_INCREF(exc);
                 _PyErr_SetRaisedException(tstate, exc);
                 monitor_reraise(tstate, frame, this_instr);
-                goto exception_unwind;
+                JUMP_TO_LABEL(exception_unwind)                 ;
             }
             stack_pointer += -2;
             DISPATCH();
         }
 
         TARGET(END_FOR) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = END_FOR;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(END_FOR);
@@ -2661,6 +3255,10 @@
         }
 
         TARGET(END_SEND) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = END_SEND;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(END_SEND);
@@ -2675,6 +3273,10 @@
         }
 
         TARGET(ENTER_EXECUTOR) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = ENTER_EXECUTOR;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             (void)this_instr;
             next_instr += 1;
@@ -2708,6 +3310,10 @@
         }
 
         TARGET(EXIT_INIT_CHECK) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = EXIT_INIT_CHECK;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(EXIT_INIT_CHECK);
@@ -2718,13 +3324,17 @@
                 PyErr_Format(PyExc_TypeError,
                              "__init__() should return None, not '%.200s'",
                              Py_TYPE(should_be_none)->tp_name);
-                goto error;
+                JUMP_TO_LABEL(error);
             }
             stack_pointer += -1;
             DISPATCH();
         }
 
         TARGET(EXTENDED_ARG) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = EXTENDED_ARG;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(EXTENDED_ARG);
@@ -2736,6 +3346,10 @@
         }
 
         TARGET(FORMAT_SIMPLE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = FORMAT_SIMPLE;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(FORMAT_SIMPLE);
@@ -2747,7 +3361,7 @@
             if (!PyUnicode_CheckExact(value)) {
                 res = PyObject_Format(value, NULL);
                 Py_DECREF(value);
-                if (res == NULL) goto pop_1_error;
+                if (res == NULL) JUMP_TO_LABEL(pop_1_error);
             }
             else {
                 res = value;
@@ -2757,6 +3371,10 @@
         }
 
         TARGET(FORMAT_WITH_SPEC) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = FORMAT_WITH_SPEC;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(FORMAT_WITH_SPEC);
@@ -2768,13 +3386,17 @@
             res = PyObject_Format(value, fmt_spec);
             Py_DECREF(value);
             Py_DECREF(fmt_spec);
-            if (res == NULL) goto pop_2_error;
+            if (res == NULL) JUMP_TO_LABEL(pop_2_error);
             stack_pointer[-2] = res;
             stack_pointer += -1;
             DISPATCH();
         }
 
         TARGET(FOR_ITER) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = FOR_ITER;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(FOR_ITER);
@@ -2805,7 +3427,7 @@
                 if (next == NULL) {
                     if (_PyErr_Occurred(tstate)) {
                         if (!_PyErr_ExceptionMatches(tstate, PyExc_StopIteration)) {
-                            goto error;
+                            JUMP_TO_LABEL(error);
                         }
                         _PyEval_MonitorRaise(tstate, frame, this_instr);
                         _PyErr_Clear(tstate);
@@ -2827,6 +3449,10 @@
         }
 
         TARGET(FOR_ITER_GEN) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = FOR_ITER_GEN;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(FOR_ITER_GEN);
@@ -2873,6 +3499,10 @@
         }
 
         TARGET(FOR_ITER_LIST) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = FOR_ITER_LIST;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(FOR_ITER_LIST);
@@ -2921,6 +3551,10 @@
         }
 
         TARGET(FOR_ITER_RANGE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = FOR_ITER_RANGE;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(FOR_ITER_RANGE);
@@ -2956,7 +3590,7 @@
                 r->start = value + r->step;
                 r->len--;
                 next = PyLong_FromLong(value);
-                if (next == NULL) goto error;
+                if (next == NULL) JUMP_TO_LABEL(error);
             }
             stack_pointer[0] = next;
             stack_pointer += 1;
@@ -2964,6 +3598,10 @@
         }
 
         TARGET(FOR_ITER_TUPLE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = FOR_ITER_TUPLE;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(FOR_ITER_TUPLE);
@@ -3009,6 +3647,10 @@
         }
 
         TARGET(GET_AITER) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = GET_AITER;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(GET_AITER);
@@ -3026,11 +3668,11 @@
                               "__aiter__ method, got %.100s",
                               type->tp_name);
                 Py_DECREF(obj);
-                if (true) goto pop_1_error;
+                if (true) JUMP_TO_LABEL(pop_1_error);
             }
             iter = (*getter)(obj);
             Py_DECREF(obj);
-            if (iter == NULL) goto pop_1_error;
+            if (iter == NULL) JUMP_TO_LABEL(pop_1_error);
             if (Py_TYPE(iter)->tp_as_async == NULL ||
                 Py_TYPE(iter)->tp_as_async->am_anext == NULL) {
                 _PyErr_Format(tstate, PyExc_TypeError,
@@ -3038,13 +3680,17 @@
                               "that does not implement __anext__: %.100s",
                               Py_TYPE(iter)->tp_name);
                 Py_DECREF(iter);
-                if (true) goto pop_1_error;
+                if (true) JUMP_TO_LABEL(pop_1_error);
             }
             stack_pointer[-1] = iter;
             DISPATCH();
         }
 
         TARGET(GET_ANEXT) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = GET_ANEXT;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(GET_ANEXT);
@@ -3057,7 +3703,7 @@
             if (PyAsyncGen_CheckExact(aiter)) {
                 awaitable = type->tp_as_async->am_anext(aiter);
                 if (awaitable == NULL) {
-                    goto error;
+                    JUMP_TO_LABEL(error);
                 }
             } else {
                 if (type->tp_as_async != NULL){
@@ -3066,7 +3712,7 @@
                 if (getter != NULL) {
                     next_iter = (*getter)(aiter);
                     if (next_iter == NULL) {
-                        goto error;
+                        JUMP_TO_LABEL(error);
                     }
                 }
                 else {
@@ -3074,7 +3720,7 @@
                                   "'async for' requires an iterator with "
                                   "__anext__ method, got %.100s",
                                   type->tp_name);
-                    goto error;
+                    JUMP_TO_LABEL(error);
                 }
                 awaitable = _PyCoro_GetAwaitableIter(next_iter);
                 if (awaitable == NULL) {
@@ -3084,7 +3730,7 @@
                         "from __anext__: %.100s",
                         Py_TYPE(next_iter)->tp_name);
                     Py_DECREF(next_iter);
-                    goto error;
+                    JUMP_TO_LABEL(error);
                 } else {
                     Py_DECREF(next_iter);
                 }
@@ -3095,6 +3741,10 @@
         }
 
         TARGET(GET_AWAITABLE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = GET_AWAITABLE;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(GET_AWAITABLE);
@@ -3119,12 +3769,16 @@
                     /* The code below jumps to `error` if `iter` is NULL. */
                 }
             }
-            if (iter == NULL) goto pop_1_error;
+            if (iter == NULL) JUMP_TO_LABEL(pop_1_error);
             stack_pointer[-1] = iter;
             DISPATCH();
         }
 
         TARGET(GET_ITER) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = GET_ITER;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(GET_ITER);
@@ -3134,12 +3788,16 @@
             /* before: [obj]; after [getiter(obj)] */
             iter = PyObject_GetIter(iterable);
             Py_DECREF(iterable);
-            if (iter == NULL) goto pop_1_error;
+            if (iter == NULL) JUMP_TO_LABEL(pop_1_error);
             stack_pointer[-1] = iter;
             DISPATCH();
         }
 
         TARGET(GET_LEN) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = GET_LEN;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(GET_LEN);
@@ -3148,15 +3806,19 @@
             obj = stack_pointer[-1];
             // PUSH(len(TOS))
             Py_ssize_t len_i = PyObject_Length(obj);
-            if (len_i < 0) goto error;
+            if (len_i < 0) JUMP_TO_LABEL(error);
             len_o = PyLong_FromSsize_t(len_i);
-            if (len_o == NULL) goto error;
+            if (len_o == NULL) JUMP_TO_LABEL(error);
             stack_pointer[0] = len_o;
             stack_pointer += 1;
             DISPATCH();
         }
 
         TARGET(GET_YIELD_FROM_ITER) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = GET_YIELD_FROM_ITER;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(GET_YIELD_FROM_ITER);
@@ -3172,7 +3834,7 @@
                     _PyErr_SetString(tstate, PyExc_TypeError,
                                      "cannot 'yield from' a coroutine object "
                                      "in a non-coroutine generator");
-                    goto error;
+                    JUMP_TO_LABEL(error);
                 }
                 iter = iterable;
             }
@@ -3183,7 +3845,7 @@
                 /* `iterable` is not a generator. */
                 iter = PyObject_GetIter(iterable);
                 if (iter == NULL) {
-                    goto error;
+                    JUMP_TO_LABEL(error);
                 }
                 Py_DECREF(iterable);
             }
@@ -3192,6 +3854,10 @@
         }
 
         TARGET(IMPORT_FROM) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = IMPORT_FROM;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(IMPORT_FROM);
@@ -3200,13 +3866,17 @@
             from = stack_pointer[-1];
             PyObject *name = GETITEM(FRAME_CO_NAMES, oparg);
             res = import_from(tstate, from, name);
-            if (res == NULL) goto error;
+            if (res == NULL) JUMP_TO_LABEL(error);
             stack_pointer[0] = res;
             stack_pointer += 1;
             DISPATCH();
         }
 
         TARGET(IMPORT_NAME) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = IMPORT_NAME;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(IMPORT_NAME);
@@ -3219,13 +3889,17 @@
             res = import_name(tstate, frame, name, fromlist, level);
             Py_DECREF(level);
             Py_DECREF(fromlist);
-            if (res == NULL) goto pop_2_error;
+            if (res == NULL) JUMP_TO_LABEL(pop_2_error);
             stack_pointer[-2] = res;
             stack_pointer += -1;
             DISPATCH();
         }
 
         TARGET(INSTRUMENTED_CALL) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = INSTRUMENTED_CALL;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             (void)this_instr;
             next_instr += 4;
@@ -3239,12 +3913,16 @@
             int err = _Py_call_instrumentation_2args(
                 tstate, PY_MONITORING_EVENT_CALL,
                 frame, this_instr, function, arg);
-            if (err) goto error;
+            if (err) JUMP_TO_LABEL(error);
             PAUSE_ADAPTIVE_COUNTER(this_instr[1].counter);
             GO_TO_INSTRUCTION(CALL);
         }
 
         TARGET(INSTRUMENTED_CALL_FUNCTION_EX) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = INSTRUMENTED_CALL_FUNCTION_EX;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(INSTRUMENTED_CALL_FUNCTION_EX);
@@ -3252,6 +3930,10 @@
         }
 
         TARGET(INSTRUMENTED_CALL_KW) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = INSTRUMENTED_CALL_KW;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             (void)this_instr;
             next_instr += 1;
@@ -3264,11 +3946,15 @@
             int err = _Py_call_instrumentation_2args(
                 tstate, PY_MONITORING_EVENT_CALL,
                 frame, this_instr, function, arg);
-            if (err) goto error;
+            if (err) JUMP_TO_LABEL(error);
             GO_TO_INSTRUCTION(CALL_KW);
         }
 
         TARGET(INSTRUMENTED_END_FOR) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = INSTRUMENTED_END_FOR;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             (void)this_instr;
             next_instr += 1;
@@ -3281,7 +3967,7 @@
              * to conform to PEP 380 */
             if (PyGen_Check(receiver)) {
                 if (monitor_stop_iteration(tstate, frame, this_instr, value)) {
-                    goto error;
+                    JUMP_TO_LABEL(error);
                 }
             }
             Py_DECREF(value);
@@ -3290,6 +3976,10 @@
         }
 
         TARGET(INSTRUMENTED_END_SEND) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = INSTRUMENTED_END_SEND;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             (void)this_instr;
             next_instr += 1;
@@ -3300,7 +3990,7 @@
             receiver = stack_pointer[-2];
             if (PyGen_Check(receiver) || PyCoro_CheckExact(receiver)) {
                 if (monitor_stop_iteration(tstate, frame, this_instr, value)) {
-                    goto error;
+                    JUMP_TO_LABEL(error);
                 }
             }
             Py_DECREF(receiver);
@@ -3310,6 +4000,10 @@
         }
 
         TARGET(INSTRUMENTED_FOR_ITER) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = INSTRUMENTED_FOR_ITER;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             (void)this_instr;
             next_instr += 2;
@@ -3325,7 +4019,7 @@
             else {
                 if (_PyErr_Occurred(tstate)) {
                     if (!_PyErr_ExceptionMatches(tstate, PyExc_StopIteration)) {
-                        goto error;
+                        JUMP_TO_LABEL(error);
                     }
                     _PyEval_MonitorRaise(tstate, frame, this_instr);
                     _PyErr_Clear(tstate);
@@ -3343,13 +4037,17 @@
         }
 
         TARGET(INSTRUMENTED_INSTRUCTION) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = INSTRUMENTED_INSTRUCTION;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             (void)this_instr;
             next_instr += 1;
             INSTRUCTION_STATS(INSTRUMENTED_INSTRUCTION);
             int next_opcode = _Py_call_instrumentation_instruction(
                 tstate, frame, this_instr);
-            if (next_opcode < 0) goto error;
+            if (next_opcode < 0) JUMP_TO_LABEL(error);
             next_instr = this_instr;
             if (_PyOpcode_Caches[next_opcode]) {
                 PAUSE_ADAPTIVE_COUNTER(next_instr[1].counter);
@@ -3360,6 +4058,10 @@
         }
 
         TARGET(INSTRUMENTED_JUMP_BACKWARD) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = INSTRUMENTED_JUMP_BACKWARD;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             (void)this_instr;
             next_instr += 2;
@@ -3371,6 +4073,10 @@
         }
 
         TARGET(INSTRUMENTED_JUMP_FORWARD) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = INSTRUMENTED_JUMP_FORWARD;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             (void)this_instr;
             next_instr += 1;
@@ -3380,6 +4086,10 @@
         }
 
         TARGET(INSTRUMENTED_LOAD_SUPER_ATTR) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = INSTRUMENTED_LOAD_SUPER_ATTR;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             (void)this_instr;
             next_instr += 2;
@@ -3392,6 +4102,10 @@
         }
 
         TARGET(INSTRUMENTED_POP_JUMP_IF_FALSE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = INSTRUMENTED_POP_JUMP_IF_FALSE;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             (void)this_instr;
             next_instr += 2;
@@ -3409,6 +4123,10 @@
         }
 
         TARGET(INSTRUMENTED_POP_JUMP_IF_NONE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = INSTRUMENTED_POP_JUMP_IF_NONE;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             (void)this_instr;
             next_instr += 2;
@@ -3432,6 +4150,10 @@
         }
 
         TARGET(INSTRUMENTED_POP_JUMP_IF_NOT_NONE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = INSTRUMENTED_POP_JUMP_IF_NOT_NONE;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             (void)this_instr;
             next_instr += 2;
@@ -3455,6 +4177,10 @@
         }
 
         TARGET(INSTRUMENTED_POP_JUMP_IF_TRUE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = INSTRUMENTED_POP_JUMP_IF_TRUE;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             (void)this_instr;
             next_instr += 2;
@@ -3472,6 +4198,10 @@
         }
 
         TARGET(INSTRUMENTED_RESUME) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = INSTRUMENTED_RESUME;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             (void)this_instr;
             next_instr += 1;
@@ -3480,7 +4210,7 @@
             uintptr_t code_version = FT_ATOMIC_LOAD_UINTPTR_ACQUIRE(_PyFrame_GetCode(frame)->_co_instrumentation_version);
             if (code_version != global_version && tstate->tracing == 0) {
                 if (_Py_Instrument(_PyFrame_GetCode(frame), tstate->interp)) {
-                    goto error;
+                    JUMP_TO_LABEL(error);
                 }
                 next_instr = this_instr;
             }
@@ -3492,7 +4222,7 @@
                 int err = _Py_call_instrumentation(
                     tstate, oparg > 0, frame, this_instr);
                 stack_pointer = _PyFrame_GetStackPointer(frame);
-                if (err) goto error;
+                if (err) JUMP_TO_LABEL(error);
                 if (frame->instr_ptr != this_instr) {
                     /* Instrumentation has jumped */
                     next_instr = frame->instr_ptr;
@@ -3503,6 +4233,10 @@
         }
 
         TARGET(INSTRUMENTED_RETURN_CONST) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = INSTRUMENTED_RETURN_CONST;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             (void)this_instr;
             next_instr += 1;
@@ -3511,22 +4245,26 @@
             int err = _Py_call_instrumentation_arg(
                 tstate, PY_MONITORING_EVENT_PY_RETURN,
                 frame, this_instr, retval);
-            if (err) goto error;
+            if (err) JUMP_TO_LABEL(error);
             Py_INCREF(retval);
             assert(EMPTY());
             _PyFrame_SetStackPointer(frame, stack_pointer);
             _Py_LeaveRecursiveCallPy(tstate);
-            assert(frame != &entry_frame);
+            assert(frame->owner != FRAME_OWNED_BY_CSTACK);
             // GH-99729: We need to unlink the frame *before* clearing it:
             _PyInterpreterFrame *dying = frame;
             frame = tstate->current_frame = dying->previous;
             _PyEval_FrameClearAndPop(tstate, dying);
             _PyFrame_StackPush(frame, retval);
             LOAD_IP(frame->return_offset);
-            goto resume_frame;
+            JUMP_TO_LABEL(resume_frame)             ;
         }
 
         TARGET(INSTRUMENTED_RETURN_VALUE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = INSTRUMENTED_RETURN_VALUE;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             (void)this_instr;
             next_instr += 1;
@@ -3536,29 +4274,33 @@
             int err = _Py_call_instrumentation_arg(
                 tstate, PY_MONITORING_EVENT_PY_RETURN,
                 frame, this_instr, retval);
-            if (err) goto error;
+            if (err) JUMP_TO_LABEL(error);
             STACK_SHRINK(1);
             assert(EMPTY());
             _PyFrame_SetStackPointer(frame, stack_pointer);
             _Py_LeaveRecursiveCallPy(tstate);
-            assert(frame != &entry_frame);
+            assert(frame->owner != FRAME_OWNED_BY_CSTACK);
             // GH-99729: We need to unlink the frame *before* clearing it:
             _PyInterpreterFrame *dying = frame;
             frame = tstate->current_frame = dying->previous;
             _PyEval_FrameClearAndPop(tstate, dying);
             _PyFrame_StackPush(frame, retval);
             LOAD_IP(frame->return_offset);
-            goto resume_frame;
+            JUMP_TO_LABEL(resume_frame)             ;
         }
 
         TARGET(INSTRUMENTED_YIELD_VALUE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = INSTRUMENTED_YIELD_VALUE;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             (void)this_instr;
             next_instr += 1;
             INSTRUCTION_STATS(INSTRUMENTED_YIELD_VALUE);
             PyObject *retval;
             retval = stack_pointer[-1];
-            assert(frame != &entry_frame);
+            assert(frame->owner != FRAME_OWNED_BY_CSTACK);
             frame->instr_ptr = next_instr;
             PyGenObject *gen = _PyFrame_GetGenerator(frame);
             assert(FRAME_SUSPENDED_YIELD_FROM == FRAME_SUSPENDED + 1);
@@ -3568,7 +4310,7 @@
             int err = _Py_call_instrumentation_arg(
                 tstate, PY_MONITORING_EVENT_PY_YIELD,
                 frame, this_instr, retval);
-            if (err) goto error;
+            if (err) JUMP_TO_LABEL(error);
             tstate->exc_info = gen->gi_exc_state.previous_item;
             gen->gi_exc_state.previous_item = NULL;
             _Py_LeaveRecursiveCallPy(tstate);
@@ -3579,16 +4321,20 @@
             /* We don't know which of these is relevant here, so keep them equal */
             assert(INLINE_CACHE_ENTRIES_SEND == INLINE_CACHE_ENTRIES_FOR_ITER);
             LOAD_IP(1 + INLINE_CACHE_ENTRIES_SEND);
-            goto resume_frame;
+            JUMP_TO_LABEL(resume_frame)             ;
         }
 
         TARGET(INTERPRETER_EXIT) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = INTERPRETER_EXIT;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(INTERPRETER_EXIT);
             PyObject *retval;
             retval = stack_pointer[-1];
-            assert(frame == &entry_frame);
+            assert(frame->owner == FRAME_OWNED_BY_CSTACK);
             assert(_PyFrame_IsIncomplete(frame));
             /* Restore previous frame and return. */
             tstate->current_frame = frame->previous;
@@ -3598,6 +4344,10 @@
         }
 
         TARGET(IS_OP) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = IS_OP;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(IS_OP);
@@ -3616,6 +4366,10 @@
         }
 
         TARGET(JUMP_BACKWARD) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = JUMP_BACKWARD;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             (void)this_instr;
             next_instr += 2;
@@ -3636,7 +4390,7 @@
                 }
                 _PyExecutorObject *executor;
                 int optimized = _PyOptimizer_Optimize(frame, start, stack_pointer, &executor);
-                if (optimized < 0) goto error;
+                if (optimized < 0) JUMP_TO_LABEL(error);
                 if (optimized) {
                     assert(tstate->previous_executor == NULL);
                     tstate->previous_executor = Py_None;
@@ -3655,6 +4409,10 @@
         }
 
         TARGET(JUMP_BACKWARD_NO_INTERRUPT) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = JUMP_BACKWARD_NO_INTERRUPT;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(JUMP_BACKWARD_NO_INTERRUPT);
@@ -3668,6 +4426,10 @@
         }
 
         TARGET(JUMP_FORWARD) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = JUMP_FORWARD;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(JUMP_FORWARD);
@@ -3676,6 +4438,10 @@
         }
 
         TARGET(LIST_APPEND) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LIST_APPEND;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(LIST_APPEND);
@@ -3683,12 +4449,16 @@
             PyObject *list;
             v = stack_pointer[-1];
             list = stack_pointer[-2 - (oparg-1)];
-            if (_PyList_AppendTakeRef((PyListObject *)list, v) < 0) goto pop_1_error;
+            if (_PyList_AppendTakeRef((PyListObject *)list, v) < 0) JUMP_TO_LABEL(pop_1_error);
             stack_pointer += -1;
             DISPATCH();
         }
 
         TARGET(LIST_EXTEND) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LIST_EXTEND;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(LIST_EXTEND);
@@ -3707,7 +4477,7 @@
                                   Py_TYPE(iterable)->tp_name);
                 }
                 Py_DECREF(iterable);
-                if (true) goto pop_1_error;
+                if (true) JUMP_TO_LABEL(pop_1_error);
             }
             assert(Py_IsNone(none_val));
             Py_DECREF(iterable);
@@ -3716,6 +4486,10 @@
         }
 
         TARGET(LOAD_ASSERTION_ERROR) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LOAD_ASSERTION_ERROR;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(LOAD_ASSERTION_ERROR);
@@ -3727,6 +4501,10 @@
         }
 
         TARGET(LOAD_ATTR) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LOAD_ATTR;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 10;
             INSTRUCTION_STATS(LOAD_ATTR);
@@ -3775,7 +4553,7 @@
                            meth | NULL | arg1 | ... | argN
                          */
                         Py_DECREF(owner);
-                        if (attr == NULL) goto pop_1_error;
+                        if (attr == NULL) JUMP_TO_LABEL(pop_1_error);
                         self_or_null = NULL;
                     }
                 }
@@ -3783,7 +4561,7 @@
                     /* Classic, pushes one value. */
                     attr = PyObject_GetAttr(owner, name);
                     Py_DECREF(owner);
-                    if (attr == NULL) goto pop_1_error;
+                    if (attr == NULL) JUMP_TO_LABEL(pop_1_error);
                 }
             }
             stack_pointer[-1] = attr;
@@ -3793,6 +4571,10 @@
         }
 
         TARGET(LOAD_ATTR_CLASS) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LOAD_ATTR_CLASS;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             next_instr += 10;
             INSTRUCTION_STATS(LOAD_ATTR_CLASS);
@@ -3826,6 +4608,10 @@
         }
 
         TARGET(LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             next_instr += 10;
             INSTRUCTION_STATS(LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN);
@@ -3861,6 +4647,10 @@
         }
 
         TARGET(LOAD_ATTR_INSTANCE_VALUE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LOAD_ATTR_INSTANCE_VALUE;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             next_instr += 10;
             INSTRUCTION_STATS(LOAD_ATTR_INSTANCE_VALUE);
@@ -3901,6 +4691,10 @@
         }
 
         TARGET(LOAD_ATTR_METHOD_LAZY_DICT) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LOAD_ATTR_METHOD_LAZY_DICT;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             next_instr += 10;
             INSTRUCTION_STATS(LOAD_ATTR_METHOD_LAZY_DICT);
@@ -3943,6 +4737,10 @@
         }
 
         TARGET(LOAD_ATTR_METHOD_NO_DICT) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LOAD_ATTR_METHOD_NO_DICT;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             next_instr += 10;
             INSTRUCTION_STATS(LOAD_ATTR_METHOD_NO_DICT);
@@ -3978,6 +4776,10 @@
         }
 
         TARGET(LOAD_ATTR_METHOD_WITH_VALUES) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LOAD_ATTR_METHOD_WITH_VALUES;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             next_instr += 10;
             INSTRUCTION_STATS(LOAD_ATTR_METHOD_WITH_VALUES);
@@ -4024,6 +4826,10 @@
         }
 
         TARGET(LOAD_ATTR_MODULE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LOAD_ATTR_MODULE;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             next_instr += 10;
             INSTRUCTION_STATS(LOAD_ATTR_MODULE);
@@ -4063,6 +4869,10 @@
         }
 
         TARGET(LOAD_ATTR_NONDESCRIPTOR_NO_DICT) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LOAD_ATTR_NONDESCRIPTOR_NO_DICT;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             next_instr += 10;
             INSTRUCTION_STATS(LOAD_ATTR_NONDESCRIPTOR_NO_DICT);
@@ -4094,6 +4904,10 @@
         }
 
         TARGET(LOAD_ATTR_NONDESCRIPTOR_WITH_VALUES) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LOAD_ATTR_NONDESCRIPTOR_WITH_VALUES;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             next_instr += 10;
             INSTRUCTION_STATS(LOAD_ATTR_NONDESCRIPTOR_WITH_VALUES);
@@ -4135,6 +4949,10 @@
         }
 
         TARGET(LOAD_ATTR_PROPERTY) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LOAD_ATTR_PROPERTY;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             next_instr += 10;
             INSTRUCTION_STATS(LOAD_ATTR_PROPERTY);
@@ -4168,6 +4986,10 @@
         }
 
         TARGET(LOAD_ATTR_SLOT) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LOAD_ATTR_SLOT;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             next_instr += 10;
             INSTRUCTION_STATS(LOAD_ATTR_SLOT);
@@ -4203,6 +5025,10 @@
         }
 
         TARGET(LOAD_ATTR_WITH_HINT) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LOAD_ATTR_WITH_HINT;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             next_instr += 10;
             INSTRUCTION_STATS(LOAD_ATTR_WITH_HINT);
@@ -4256,15 +5082,19 @@
         }
 
         TARGET(LOAD_BUILD_CLASS) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LOAD_BUILD_CLASS;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(LOAD_BUILD_CLASS);
             PyObject *bc;
-            if (PyMapping_GetOptionalItem(BUILTINS(), &_Py_ID(__build_class__), &bc) < 0) goto error;
+            if (PyMapping_GetOptionalItem(BUILTINS(), &_Py_ID(__build_class__), &bc) < 0) JUMP_TO_LABEL(error);
             if (bc == NULL) {
                 _PyErr_SetString(tstate, PyExc_NameError,
                                  "__build_class__ not found");
-                if (true) goto error;
+                if (true) JUMP_TO_LABEL(error);
             }
             stack_pointer[0] = bc;
             stack_pointer += 1;
@@ -4272,6 +5102,10 @@
         }
 
         TARGET(LOAD_CONST) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LOAD_CONST;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(LOAD_CONST);
@@ -4284,6 +5118,10 @@
         }
 
         TARGET(LOAD_DEREF) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LOAD_DEREF;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(LOAD_DEREF);
@@ -4292,7 +5130,7 @@
             value = PyCell_GetRef(cell);
             if (value == NULL) {
                 _PyEval_FormatExcUnbound(tstate, _PyFrame_GetCode(frame), oparg);
-                if (true) goto error;
+                if (true) JUMP_TO_LABEL(error);
             }
             stack_pointer[0] = value;
             stack_pointer += 1;
@@ -4300,6 +5138,10 @@
         }
 
         TARGET(LOAD_FAST) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LOAD_FAST;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(LOAD_FAST);
@@ -4313,6 +5155,10 @@
         }
 
         TARGET(LOAD_FAST_AND_CLEAR) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LOAD_FAST_AND_CLEAR;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(LOAD_FAST_AND_CLEAR);
@@ -4326,6 +5172,10 @@
         }
 
         TARGET(LOAD_FAST_CHECK) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LOAD_FAST_CHECK;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(LOAD_FAST_CHECK);
@@ -4336,7 +5186,7 @@
                     UNBOUNDLOCAL_ERROR_MSG,
                     PyTuple_GetItem(_PyFrame_GetCode(frame)->co_localsplusnames, oparg)
                 );
-                if (1) goto error;
+                if (1) JUMP_TO_LABEL(error);
             }
             Py_INCREF(value);
             stack_pointer[0] = value;
@@ -4345,6 +5195,10 @@
         }
 
         TARGET(LOAD_FAST_LOAD_FAST) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LOAD_FAST_LOAD_FAST;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(LOAD_FAST_LOAD_FAST);
@@ -4363,6 +5217,10 @@
         }
 
         TARGET(LOAD_FROM_DICT_OR_DEREF) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LOAD_FROM_DICT_OR_DEREF;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(LOAD_FROM_DICT_OR_DEREF);
@@ -4374,14 +5232,14 @@
             assert(oparg >= 0 && oparg < _PyFrame_GetCode(frame)->co_nlocalsplus);
             name = PyTuple_GET_ITEM(_PyFrame_GetCode(frame)->co_localsplusnames, oparg);
             if (PyMapping_GetOptionalItem(class_dict, name, &value) < 0) {
-                goto error;
+                JUMP_TO_LABEL(error);
             }
             if (!value) {
                 PyCellObject *cell = (PyCellObject *)GETLOCAL(oparg);
                 value = PyCell_GetRef(cell);
                 if (value == NULL) {
                     _PyEval_FormatExcUnbound(tstate, _PyFrame_GetCode(frame), oparg);
-                    goto error;
+                    JUMP_TO_LABEL(error);
                 }
             }
             Py_DECREF(class_dict);
@@ -4390,6 +5248,10 @@
         }
 
         TARGET(LOAD_FROM_DICT_OR_GLOBALS) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LOAD_FROM_DICT_OR_GLOBALS;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(LOAD_FROM_DICT_OR_GLOBALS);
@@ -4398,7 +5260,7 @@
             mod_or_class_dict = stack_pointer[-1];
             PyObject *name = GETITEM(FRAME_CO_NAMES, oparg);
             if (PyMapping_GetOptionalItem(mod_or_class_dict, name, &v) < 0) {
-                goto error;
+                JUMP_TO_LABEL(error);
             }
             if (v == NULL) {
                 if (PyDict_CheckExact(GLOBALS())
@@ -4414,21 +5276,21 @@
                             _PyEval_FormatExcCheckArg(tstate, PyExc_NameError,
                                 NAME_ERROR_MSG, name);
                         }
-                        goto error;
+                        JUMP_TO_LABEL(error);
                     }
                 }
                 else {
                     /* Slow-path if globals or builtins is not a dict */
                     /* namespace 1: globals */
-                    if (PyMapping_GetOptionalItem(GLOBALS(), name, &v) < 0) goto pop_1_error;
+                    if (PyMapping_GetOptionalItem(GLOBALS(), name, &v) < 0) JUMP_TO_LABEL(pop_1_error);
                     if (v == NULL) {
                         /* namespace 2: builtins */
-                        if (PyMapping_GetOptionalItem(BUILTINS(), name, &v) < 0) goto pop_1_error;
+                        if (PyMapping_GetOptionalItem(BUILTINS(), name, &v) < 0) JUMP_TO_LABEL(pop_1_error);
                         if (v == NULL) {
                             _PyEval_FormatExcCheckArg(
                                 tstate, PyExc_NameError,
                                 NAME_ERROR_MSG, name);
-                            if (true) goto pop_1_error;
+                            if (true) JUMP_TO_LABEL(pop_1_error);
                         }
                     }
                 }
@@ -4439,6 +5301,10 @@
         }
 
         TARGET(LOAD_GLOBAL) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LOAD_GLOBAL;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 5;
             INSTRUCTION_STATS(LOAD_GLOBAL);
@@ -4481,21 +5347,21 @@
                             _PyEval_FormatExcCheckArg(tstate, PyExc_NameError,
                                 NAME_ERROR_MSG, name);
                         }
-                        if (true) goto error;
+                        if (true) JUMP_TO_LABEL(error);
                     }
                 }
                 else {
                     /* Slow-path if globals or builtins is not a dict */
                     /* namespace 1: globals */
-                    if (PyMapping_GetOptionalItem(GLOBALS(), name, &res) < 0) goto error;
+                    if (PyMapping_GetOptionalItem(GLOBALS(), name, &res) < 0) JUMP_TO_LABEL(error);
                     if (res == NULL) {
                         /* namespace 2: builtins */
-                        if (PyMapping_GetOptionalItem(BUILTINS(), name, &res) < 0) goto error;
+                        if (PyMapping_GetOptionalItem(BUILTINS(), name, &res) < 0) JUMP_TO_LABEL(error);
                         if (res == NULL) {
                             _PyEval_FormatExcCheckArg(
                                 tstate, PyExc_NameError,
                                 NAME_ERROR_MSG, name);
-                            if (true) goto error;
+                            if (true) JUMP_TO_LABEL(error);
                         }
                     }
                 }
@@ -4508,6 +5374,10 @@
         }
 
         TARGET(LOAD_GLOBAL_BUILTIN) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LOAD_GLOBAL_BUILTIN;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             next_instr += 5;
             INSTRUCTION_STATS(LOAD_GLOBAL_BUILTIN);
@@ -4549,6 +5419,10 @@
         }
 
         TARGET(LOAD_GLOBAL_MODULE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LOAD_GLOBAL_MODULE;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             next_instr += 5;
             INSTRUCTION_STATS(LOAD_GLOBAL_MODULE);
@@ -4583,6 +5457,10 @@
         }
 
         TARGET(LOAD_LOCALS) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LOAD_LOCALS;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(LOAD_LOCALS);
@@ -4591,7 +5469,7 @@
             if (locals == NULL) {
                 _PyErr_SetString(tstate, PyExc_SystemError,
                                  "no locals found");
-                if (true) goto error;
+                if (true) JUMP_TO_LABEL(error);
             }
             Py_INCREF(locals);
             stack_pointer[0] = locals;
@@ -4600,6 +5478,10 @@
         }
 
         TARGET(LOAD_NAME) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LOAD_NAME;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(LOAD_NAME);
@@ -4608,25 +5490,25 @@
             if (mod_or_class_dict == NULL) {
                 _PyErr_SetString(tstate, PyExc_SystemError,
                                  "no locals found");
-                if (true) goto error;
+                if (true) JUMP_TO_LABEL(error);
             }
             PyObject *name = GETITEM(FRAME_CO_NAMES, oparg);
             if (PyMapping_GetOptionalItem(mod_or_class_dict, name, &v) < 0) {
-                goto error;
+                JUMP_TO_LABEL(error);
             }
             if (v == NULL) {
                 if (PyDict_GetItemRef(GLOBALS(), name, &v) < 0) {
-                    goto error;
+                    JUMP_TO_LABEL(error);
                 }
                 if (v == NULL) {
                     if (PyMapping_GetOptionalItem(BUILTINS(), name, &v) < 0) {
-                        goto error;
+                        JUMP_TO_LABEL(error);
                     }
                     if (v == NULL) {
                         _PyEval_FormatExcCheckArg(
                             tstate, PyExc_NameError,
                             NAME_ERROR_MSG, name);
-                        goto error;
+                        JUMP_TO_LABEL(error);
                     }
                 }
             }
@@ -4636,6 +5518,10 @@
         }
 
         TARGET(LOAD_SUPER_ATTR) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LOAD_SUPER_ATTR;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(LOAD_SUPER_ATTR);
@@ -4672,7 +5558,7 @@
                     int err = _Py_call_instrumentation_2args(
                         tstate, PY_MONITORING_EVENT_CALL,
                         frame, this_instr, global_super, arg);
-                    if (err) goto pop_3_error;
+                    if (err) JUMP_TO_LABEL(pop_3_error);
                 }
                 // we make no attempt to optimize here; specializations should
                 // handle any case whose performance we care about
@@ -4697,11 +5583,11 @@
                 Py_DECREF(global_super);
                 Py_DECREF(class);
                 Py_DECREF(self);
-                if (super == NULL) goto pop_3_error;
+                if (super == NULL) JUMP_TO_LABEL(pop_3_error);
                 PyObject *name = GETITEM(FRAME_CO_NAMES, oparg >> 2);
                 attr = PyObject_GetAttr(super, name);
                 Py_DECREF(super);
-                if (attr == NULL) goto pop_3_error;
+                if (attr == NULL) JUMP_TO_LABEL(pop_3_error);
                 null = NULL;
             }
             stack_pointer[-3] = attr;
@@ -4709,8 +5595,92 @@
             stack_pointer += -2 + (oparg & 1);
             DISPATCH();
         }
+        #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+
+        TARGET(INSTRUMENTED_BODY_LOAD_SUPER_ATTR) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = INSTRUMENTED_LOAD_SUPER_ATTR;
+            (void)opcode;
+            #endif
+            frame->instr_ptr = next_instr;
+            next_instr += 2;
+            INSTRUCTION_STATS(INSTRUMENTED_LOAD_SUPER_ATTR);
+            _Py_CODEUNIT *this_instr = next_instr - 2;
+            (void)this_instr;
+            PyObject *class;
+            PyObject *global_super;
+            PyObject *self;
+            PyObject *attr;
+            PyObject *null = NULL;
+            // _SPECIALIZE_LOAD_SUPER_ATTR
+            class = stack_pointer[-2];
+            global_super = stack_pointer[-3];
+            {
+                uint16_t counter = read_u16(&this_instr[1].cache);
+                (void)counter;
+                #if ENABLE_SPECIALIZATION
+                int load_method = oparg & 1;
+                if (ADAPTIVE_COUNTER_TRIGGERS(counter)) {
+                    next_instr = this_instr;
+                    _Py_Specialize_LoadSuperAttr(global_super, class, next_instr, load_method);
+                    DISPATCH_SAME_OPARG();
+                }
+                STAT_INC(LOAD_SUPER_ATTR, deferred);
+                ADVANCE_ADAPTIVE_COUNTER(this_instr[1].counter);
+                #endif  /* ENABLE_SPECIALIZATION */
+            }
+            // _LOAD_SUPER_ATTR
+            self = stack_pointer[-1];
+            {
+                if (opcode == INSTRUMENTED_LOAD_SUPER_ATTR) {
+                    PyObject *arg = oparg & 2 ? class : &_PyInstrumentation_MISSING;
+                    int err = _Py_call_instrumentation_2args(
+                        tstate, PY_MONITORING_EVENT_CALL,
+                        frame, this_instr, global_super, arg);
+                    if (err) JUMP_TO_LABEL(pop_3_error);
+                }
+                // we make no attempt to optimize here; specializations should
+                // handle any case whose performance we care about
+                PyObject *stack[] = {class, self};
+                PyObject *super = PyObject_Vectorcall(global_super, stack, oparg & 2, NULL);
+                if (opcode == INSTRUMENTED_LOAD_SUPER_ATTR) {
+                    PyObject *arg = oparg & 2 ? class : &_PyInstrumentation_MISSING;
+                    if (super == NULL) {
+                        _Py_call_instrumentation_exc2(
+                            tstate, PY_MONITORING_EVENT_C_RAISE,
+                            frame, this_instr, global_super, arg);
+                    }
+                    else {
+                        int err = _Py_call_instrumentation_2args(
+                            tstate, PY_MONITORING_EVENT_C_RETURN,
+                            frame, this_instr, global_super, arg);
+                        if (err < 0) {
+                            Py_CLEAR(super);
+                        }
+                    }
+                }
+                Py_DECREF(global_super);
+                Py_DECREF(class);
+                Py_DECREF(self);
+                if (super == NULL) JUMP_TO_LABEL(pop_3_error);
+                PyObject *name = GETITEM(FRAME_CO_NAMES, oparg >> 2);
+                attr = PyObject_GetAttr(super, name);
+                Py_DECREF(super);
+                if (attr == NULL) JUMP_TO_LABEL(pop_3_error);
+                null = NULL;
+            }
+            stack_pointer[-3] = attr;
+            if (oparg & 1) stack_pointer[-2] = null;
+            stack_pointer += -2 + (oparg & 1);
+            DISPATCH();
+        }
+        #endif
 
         TARGET(LOAD_SUPER_ATTR_ATTR) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LOAD_SUPER_ATTR_ATTR;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(LOAD_SUPER_ATTR_ATTR);
@@ -4732,13 +5702,17 @@
             Py_DECREF(global_super);
             Py_DECREF(class);
             Py_DECREF(self);
-            if (attr == NULL) goto pop_3_error;
+            if (attr == NULL) JUMP_TO_LABEL(pop_3_error);
             stack_pointer[-3] = attr;
             stack_pointer += -2;
             DISPATCH();
         }
 
         TARGET(LOAD_SUPER_ATTR_METHOD) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = LOAD_SUPER_ATTR_METHOD;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(LOAD_SUPER_ATTR_METHOD);
@@ -4765,7 +5739,7 @@
             Py_DECREF(class);
             if (attr == NULL) {
                 Py_DECREF(self);
-                if (true) goto pop_3_error;
+                if (true) JUMP_TO_LABEL(pop_3_error);
             }
             if (method_found) {
                 self_or_null = self; // transfer ownership
@@ -4780,6 +5754,10 @@
         }
 
         TARGET(MAKE_CELL) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = MAKE_CELL;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(MAKE_CELL);
@@ -4788,13 +5766,17 @@
             PyObject *initial = GETLOCAL(oparg);
             PyObject *cell = PyCell_New(initial);
             if (cell == NULL) {
-                goto error;
+                JUMP_TO_LABEL(error);
             }
             SETLOCAL(oparg, cell);
             DISPATCH();
         }
 
         TARGET(MAKE_FUNCTION) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = MAKE_FUNCTION;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(MAKE_FUNCTION);
@@ -4805,7 +5787,7 @@
             PyFunction_New(codeobj, GLOBALS());
             Py_DECREF(codeobj);
             if (func_obj == NULL) {
-                goto error;
+                JUMP_TO_LABEL(error);
             }
             _PyFunction_SetVersion(
                                    func_obj, ((PyCodeObject *)codeobj)->co_version);
@@ -4815,6 +5797,10 @@
         }
 
         TARGET(MAP_ADD) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = MAP_ADD;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(MAP_ADD);
@@ -4827,12 +5813,16 @@
             assert(PyDict_CheckExact(dict));
             /* dict[key] = value */
             // Do not DECREF INPUTS because the function steals the references
-            if (_PyDict_SetItem_Take2((PyDictObject *)dict, key, value) != 0) goto pop_2_error;
+            if (_PyDict_SetItem_Take2((PyDictObject *)dict, key, value) != 0) JUMP_TO_LABEL(pop_2_error);
             stack_pointer += -2;
             DISPATCH();
         }
 
         TARGET(MATCH_CLASS) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = MATCH_CLASS;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(MATCH_CLASS);
@@ -4854,7 +5844,7 @@
                 assert(PyTuple_CheckExact(attrs));  // Success!
             }
             else {
-                if (_PyErr_Occurred(tstate)) goto pop_3_error;
+                if (_PyErr_Occurred(tstate)) JUMP_TO_LABEL(pop_3_error);
                 // Error!
                 attrs = Py_None;  // Failure!
             }
@@ -4864,6 +5854,10 @@
         }
 
         TARGET(MATCH_KEYS) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = MATCH_KEYS;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(MATCH_KEYS);
@@ -4874,13 +5868,17 @@
             subject = stack_pointer[-2];
             // On successful match, PUSH(values). Otherwise, PUSH(None).
             values_or_none = _PyEval_MatchKeys(tstate, subject, keys);
-            if (values_or_none == NULL) goto error;
+            if (values_or_none == NULL) JUMP_TO_LABEL(error);
             stack_pointer[0] = values_or_none;
             stack_pointer += 1;
             DISPATCH();
         }
 
         TARGET(MATCH_MAPPING) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = MATCH_MAPPING;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(MATCH_MAPPING);
@@ -4895,6 +5893,10 @@
         }
 
         TARGET(MATCH_SEQUENCE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = MATCH_SEQUENCE;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(MATCH_SEQUENCE);
@@ -4909,6 +5911,10 @@
         }
 
         TARGET(NOP) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = NOP;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(NOP);
@@ -4916,6 +5922,10 @@
         }
 
         TARGET(POP_EXCEPT) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = POP_EXCEPT;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(POP_EXCEPT);
@@ -4928,6 +5938,10 @@
         }
 
         TARGET(POP_JUMP_IF_FALSE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = POP_JUMP_IF_FALSE;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             (void)this_instr;
             next_instr += 2;
@@ -4946,6 +5960,10 @@
         }
 
         TARGET(POP_JUMP_IF_NONE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = POP_JUMP_IF_NONE;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             (void)this_instr;
             next_instr += 2;
@@ -4980,6 +5998,10 @@
         }
 
         TARGET(POP_JUMP_IF_NOT_NONE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = POP_JUMP_IF_NOT_NONE;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             (void)this_instr;
             next_instr += 2;
@@ -5014,6 +6036,10 @@
         }
 
         TARGET(POP_JUMP_IF_TRUE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = POP_JUMP_IF_TRUE;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             (void)this_instr;
             next_instr += 2;
@@ -5032,6 +6058,10 @@
         }
 
         TARGET(POP_TOP) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = POP_TOP;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(POP_TOP);
@@ -5043,6 +6073,10 @@
         }
 
         TARGET(PUSH_EXC_INFO) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = PUSH_EXC_INFO;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(PUSH_EXC_INFO);
@@ -5065,6 +6099,10 @@
         }
 
         TARGET(PUSH_NULL) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = PUSH_NULL;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(PUSH_NULL);
@@ -5076,6 +6114,10 @@
         }
 
         TARGET(RAISE_VARARGS) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = RAISE_VARARGS;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             (void)this_instr;
             next_instr += 1;
@@ -5094,7 +6136,7 @@
                 if (do_raise(tstate, exc, cause)) {
                     assert(oparg == 0);
                     monitor_reraise(tstate, frame, this_instr);
-                    goto exception_unwind;
+                    JUMP_TO_LABEL(exception_unwind)                 ;
                 }
                 break;
                 default:
@@ -5102,10 +6144,14 @@
                                  "bad RAISE_VARARGS oparg");
                 break;
             }
-            if (true) { stack_pointer += -oparg; goto error; }
+            if (true) { stack_pointer += -oparg; JUMP_TO_LABEL(error); }
         }
 
         TARGET(RERAISE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = RERAISE;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             (void)this_instr;
             next_instr += 1;
@@ -5124,17 +6170,21 @@
                 else {
                     assert(PyLong_Check(lasti));
                     _PyErr_SetString(tstate, PyExc_SystemError, "lasti is not an int");
-                    goto error;
+                    JUMP_TO_LABEL(error);
                 }
             }
             assert(exc && PyExceptionInstance_Check(exc));
             Py_INCREF(exc);
             _PyErr_SetRaisedException(tstate, exc);
             monitor_reraise(tstate, frame, this_instr);
-            goto exception_unwind;
+            JUMP_TO_LABEL(exception_unwind)                 ;
         }
 
         TARGET(RESERVED) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = RESERVED;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(RESERVED);
@@ -5144,6 +6194,10 @@
         }
 
         TARGET(RESUME) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = RESUME;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(RESUME);
@@ -5168,7 +6222,7 @@
                 assert((code_version & 255) == 0);
                 if (code_version != global_version) {
                     int err = _Py_Instrument(_PyFrame_GetCode(frame), tstate->interp);
-                    if (err) goto error;
+                    if (err) JUMP_TO_LABEL(error);
                     next_instr = this_instr;
                     DISPATCH();
                 }
@@ -5189,6 +6243,10 @@
         }
 
         TARGET(RESUME_CHECK) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = RESUME_CHECK;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(RESUME_CHECK);
@@ -5205,6 +6263,10 @@
         }
 
         TARGET(RETURN_CONST) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = RETURN_CONST;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(RETURN_CONST);
@@ -5219,7 +6281,7 @@
             retval = value;
             {
                 #if TIER_ONE
-                assert(frame != &entry_frame);
+                assert(frame->owner != FRAME_OWNED_BY_CSTACK);
                 #endif
                 _PyFrame_SetStackPointer(frame, stack_pointer);
                 assert(EMPTY());
@@ -5237,6 +6299,10 @@
         }
 
         TARGET(RETURN_GENERATOR) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = RETURN_GENERATOR;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(RETURN_GENERATOR);
@@ -5245,7 +6311,7 @@
             PyFunctionObject *func = (PyFunctionObject *)frame->f_funcobj;
             PyGenObject *gen = (PyGenObject *)_Py_MakeCoro(func);
             if (gen == NULL) {
-                goto error;
+                JUMP_TO_LABEL(error);
             }
             assert(EMPTY());
             _PyFrame_SetStackPointer(frame, stack_pointer);
@@ -5269,13 +6335,17 @@
         }
 
         TARGET(RETURN_VALUE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = RETURN_VALUE;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(RETURN_VALUE);
             PyObject *retval;
             retval = stack_pointer[-1];
             #if TIER_ONE
-            assert(frame != &entry_frame);
+            assert(frame->owner != FRAME_OWNED_BY_CSTACK);
             #endif
             stack_pointer += -1;
             _PyFrame_SetStackPointer(frame, stack_pointer);
@@ -5293,6 +6363,10 @@
         }
 
         TARGET(SEND) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = SEND;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(SEND);
@@ -5320,7 +6394,7 @@
             // _SEND
             v = stack_pointer[-1];
             {
-                assert(frame != &entry_frame);
+                assert(frame->owner != FRAME_OWNED_BY_CSTACK);
                 if ((tstate->interp->eval_frame == NULL) &&
                     (Py_TYPE(receiver) == &PyGen_Type || Py_TYPE(receiver) == &PyCoro_Type) &&
                     ((PyGenObject *)receiver)->gi_frame_state < FRAME_EXECUTING)
@@ -5352,7 +6426,7 @@
                         JUMPBY(oparg);
                     }
                     else {
-                        goto error;
+                        JUMP_TO_LABEL(error);
                     }
                 }
                 Py_DECREF(v);
@@ -5362,6 +6436,10 @@
         }
 
         TARGET(SEND_GEN) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = SEND_GEN;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(SEND_GEN);
@@ -5388,6 +6466,10 @@
         }
 
         TARGET(SETUP_ANNOTATIONS) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = SETUP_ANNOTATIONS;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(SETUP_ANNOTATIONS);
@@ -5396,17 +6478,17 @@
             if (LOCALS() == NULL) {
                 _PyErr_Format(tstate, PyExc_SystemError,
                               "no locals found when setting up annotations");
-                if (true) goto error;
+                if (true) JUMP_TO_LABEL(error);
             }
             /* check if __annotations__ in locals()... */
-            if (PyMapping_GetOptionalItem(LOCALS(), &_Py_ID(__annotations__), &ann_dict) < 0) goto error;
+            if (PyMapping_GetOptionalItem(LOCALS(), &_Py_ID(__annotations__), &ann_dict) < 0) JUMP_TO_LABEL(error);
             if (ann_dict == NULL) {
                 ann_dict = PyDict_New();
-                if (ann_dict == NULL) goto error;
+                if (ann_dict == NULL) JUMP_TO_LABEL(error);
                 err = PyObject_SetItem(LOCALS(), &_Py_ID(__annotations__),
                                        ann_dict);
                 Py_DECREF(ann_dict);
-                if (err) goto error;
+                if (err) JUMP_TO_LABEL(error);
             }
             else {
                 Py_DECREF(ann_dict);
@@ -5415,6 +6497,10 @@
         }
 
         TARGET(SET_ADD) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = SET_ADD;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(SET_ADD);
@@ -5424,12 +6510,16 @@
             set = stack_pointer[-2 - (oparg-1)];
             int err = PySet_Add(set, v);
             Py_DECREF(v);
-            if (err) goto pop_1_error;
+            if (err) JUMP_TO_LABEL(pop_1_error);
             stack_pointer += -1;
             DISPATCH();
         }
 
         TARGET(SET_FUNCTION_ATTRIBUTE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = SET_FUNCTION_ATTRIBUTE;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(SET_FUNCTION_ATTRIBUTE);
@@ -5467,6 +6557,10 @@
         }
 
         TARGET(SET_UPDATE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = SET_UPDATE;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(SET_UPDATE);
@@ -5476,12 +6570,16 @@
             set = stack_pointer[-2 - (oparg-1)];
             int err = _PySet_Update(set, iterable);
             Py_DECREF(iterable);
-            if (err < 0) goto pop_1_error;
+            if (err < 0) JUMP_TO_LABEL(pop_1_error);
             stack_pointer += -1;
             DISPATCH();
         }
 
         TARGET(STORE_ATTR) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = STORE_ATTR;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 5;
             INSTRUCTION_STATS(STORE_ATTR);
@@ -5514,13 +6612,17 @@
                 int err = PyObject_SetAttr(owner, name, v);
                 Py_DECREF(v);
                 Py_DECREF(owner);
-                if (err) goto pop_2_error;
+                if (err) JUMP_TO_LABEL(pop_2_error);
             }
             stack_pointer += -2;
             DISPATCH();
         }
 
         TARGET(STORE_ATTR_INSTANCE_VALUE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = STORE_ATTR_INSTANCE_VALUE;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             next_instr += 5;
             INSTRUCTION_STATS(STORE_ATTR_INSTANCE_VALUE);
@@ -5565,6 +6667,10 @@
         }
 
         TARGET(STORE_ATTR_SLOT) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = STORE_ATTR_SLOT;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             next_instr += 5;
             INSTRUCTION_STATS(STORE_ATTR_SLOT);
@@ -5596,6 +6702,10 @@
         }
 
         TARGET(STORE_ATTR_WITH_HINT) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = STORE_ATTR_WITH_HINT;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             next_instr += 5;
             INSTRUCTION_STATS(STORE_ATTR_WITH_HINT);
@@ -5649,6 +6759,10 @@
         }
 
         TARGET(STORE_DEREF) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = STORE_DEREF;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(STORE_DEREF);
@@ -5661,6 +6775,10 @@
         }
 
         TARGET(STORE_FAST) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = STORE_FAST;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(STORE_FAST);
@@ -5672,6 +6790,10 @@
         }
 
         TARGET(STORE_FAST_LOAD_FAST) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = STORE_FAST_LOAD_FAST;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(STORE_FAST_LOAD_FAST);
@@ -5688,6 +6810,10 @@
         }
 
         TARGET(STORE_FAST_STORE_FAST) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = STORE_FAST_STORE_FAST;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(STORE_FAST_STORE_FAST);
@@ -5704,6 +6830,10 @@
         }
 
         TARGET(STORE_GLOBAL) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = STORE_GLOBAL;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(STORE_GLOBAL);
@@ -5712,12 +6842,16 @@
             PyObject *name = GETITEM(FRAME_CO_NAMES, oparg);
             int err = PyDict_SetItem(GLOBALS(), name, v);
             Py_DECREF(v);
-            if (err) goto pop_1_error;
+            if (err) JUMP_TO_LABEL(pop_1_error);
             stack_pointer += -1;
             DISPATCH();
         }
 
         TARGET(STORE_NAME) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = STORE_NAME;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(STORE_NAME);
@@ -5730,19 +6864,23 @@
                 _PyErr_Format(tstate, PyExc_SystemError,
                               "no locals found when storing %R", name);
                 Py_DECREF(v);
-                if (true) goto pop_1_error;
+                if (true) JUMP_TO_LABEL(pop_1_error);
             }
             if (PyDict_CheckExact(ns))
             err = PyDict_SetItem(ns, name, v);
             else
             err = PyObject_SetItem(ns, name, v);
             Py_DECREF(v);
-            if (err) goto pop_1_error;
+            if (err) JUMP_TO_LABEL(pop_1_error);
             stack_pointer += -1;
             DISPATCH();
         }
 
         TARGET(STORE_SLICE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = STORE_SLICE;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(STORE_SLICE);
@@ -5765,12 +6903,16 @@
             }
             Py_DECREF(v);
             Py_DECREF(container);
-            if (err) goto pop_4_error;
+            if (err) JUMP_TO_LABEL(pop_4_error);
             stack_pointer += -4;
             DISPATCH();
         }
 
         TARGET(STORE_SUBSCR) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = STORE_SUBSCR;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(STORE_SUBSCR);
@@ -5804,13 +6946,17 @@
                 Py_DECREF(v);
                 Py_DECREF(container);
                 Py_DECREF(sub);
-                if (err) goto pop_3_error;
+                if (err) JUMP_TO_LABEL(pop_3_error);
             }
             stack_pointer += -3;
             DISPATCH();
         }
 
         TARGET(STORE_SUBSCR_DICT) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = STORE_SUBSCR_DICT;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(STORE_SUBSCR_DICT);
@@ -5826,12 +6972,16 @@
             STAT_INC(STORE_SUBSCR, hit);
             int err = _PyDict_SetItem_Take2((PyDictObject *)dict, sub, value);
             Py_DECREF(dict);
-            if (err) goto pop_3_error;
+            if (err) JUMP_TO_LABEL(pop_3_error);
             stack_pointer += -3;
             DISPATCH();
         }
 
         TARGET(STORE_SUBSCR_LIST_INT) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = STORE_SUBSCR_LIST_INT;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(STORE_SUBSCR_LIST_INT);
@@ -5862,6 +7012,10 @@
         }
 
         TARGET(SWAP) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = SWAP;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(SWAP);
@@ -5876,6 +7030,10 @@
         }
 
         TARGET(TO_BOOL) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = TO_BOOL;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 4;
             INSTRUCTION_STATS(TO_BOOL);
@@ -5904,7 +7062,7 @@
             {
                 int err = PyObject_IsTrue(value);
                 Py_DECREF(value);
-                if (err < 0) goto pop_1_error;
+                if (err < 0) JUMP_TO_LABEL(pop_1_error);
                 res = err ? Py_True : Py_False;
             }
             stack_pointer[-1] = res;
@@ -5912,6 +7070,10 @@
         }
 
         TARGET(TO_BOOL_ALWAYS_TRUE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = TO_BOOL_ALWAYS_TRUE;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             next_instr += 4;
             INSTRUCTION_STATS(TO_BOOL_ALWAYS_TRUE);
@@ -5939,6 +7101,10 @@
         }
 
         TARGET(TO_BOOL_BOOL) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = TO_BOOL_BOOL;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 4;
             INSTRUCTION_STATS(TO_BOOL_BOOL);
@@ -5953,6 +7119,10 @@
         }
 
         TARGET(TO_BOOL_INT) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = TO_BOOL_INT;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 4;
             INSTRUCTION_STATS(TO_BOOL_INT);
@@ -5977,6 +7147,10 @@
         }
 
         TARGET(TO_BOOL_LIST) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = TO_BOOL_LIST;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 4;
             INSTRUCTION_STATS(TO_BOOL_LIST);
@@ -5995,6 +7169,10 @@
         }
 
         TARGET(TO_BOOL_NONE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = TO_BOOL_NONE;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 4;
             INSTRUCTION_STATS(TO_BOOL_NONE);
@@ -6013,6 +7191,10 @@
         }
 
         TARGET(TO_BOOL_STR) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = TO_BOOL_STR;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 4;
             INSTRUCTION_STATS(TO_BOOL_STR);
@@ -6038,6 +7220,10 @@
         }
 
         TARGET(UNARY_INVERT) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = UNARY_INVERT;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(UNARY_INVERT);
@@ -6046,12 +7232,16 @@
             value = stack_pointer[-1];
             res = PyNumber_Invert(value);
             Py_DECREF(value);
-            if (res == NULL) goto pop_1_error;
+            if (res == NULL) JUMP_TO_LABEL(pop_1_error);
             stack_pointer[-1] = res;
             DISPATCH();
         }
 
         TARGET(UNARY_NEGATIVE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = UNARY_NEGATIVE;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(UNARY_NEGATIVE);
@@ -6060,12 +7250,16 @@
             value = stack_pointer[-1];
             res = PyNumber_Negative(value);
             Py_DECREF(value);
-            if (res == NULL) goto pop_1_error;
+            if (res == NULL) JUMP_TO_LABEL(pop_1_error);
             stack_pointer[-1] = res;
             DISPATCH();
         }
 
         TARGET(UNARY_NOT) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = UNARY_NOT;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(UNARY_NOT);
@@ -6079,6 +7273,10 @@
         }
 
         TARGET(UNPACK_EX) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = UNPACK_EX;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(UNPACK_EX);
@@ -6088,12 +7286,16 @@
             PyObject **top = stack_pointer + totalargs - 1;
             int res = _PyEval_UnpackIterable(tstate, seq, oparg & 0xFF, oparg >> 8, top);
             Py_DECREF(seq);
-            if (res == 0) goto pop_1_error;
+            if (res == 0) JUMP_TO_LABEL(pop_1_error);
             stack_pointer += (oparg >> 8) + (oparg & 0xFF);
             DISPATCH();
         }
 
         TARGET(UNPACK_SEQUENCE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = UNPACK_SEQUENCE;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(UNPACK_SEQUENCE);
@@ -6123,13 +7325,17 @@
                 PyObject **top = stack_pointer + oparg - 1;
                 int res = _PyEval_UnpackIterable(tstate, seq, oparg, -1, top);
                 Py_DECREF(seq);
-                if (res == 0) goto pop_1_error;
+                if (res == 0) JUMP_TO_LABEL(pop_1_error);
             }
             stack_pointer += -1 + oparg;
             DISPATCH();
         }
 
         TARGET(UNPACK_SEQUENCE_LIST) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = UNPACK_SEQUENCE_LIST;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(UNPACK_SEQUENCE_LIST);
@@ -6152,6 +7358,10 @@
         }
 
         TARGET(UNPACK_SEQUENCE_TUPLE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = UNPACK_SEQUENCE_TUPLE;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(UNPACK_SEQUENCE_TUPLE);
@@ -6174,6 +7384,10 @@
         }
 
         TARGET(UNPACK_SEQUENCE_TWO_TUPLE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = UNPACK_SEQUENCE_TWO_TUPLE;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 2;
             INSTRUCTION_STATS(UNPACK_SEQUENCE_TWO_TUPLE);
@@ -6197,6 +7411,10 @@
         }
 
         TARGET(WITH_EXCEPT_START) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = WITH_EXCEPT_START;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(WITH_EXCEPT_START);
@@ -6230,13 +7448,17 @@
             PyObject *stack[4] = {NULL, exc, val, tb};
             res = PyObject_Vectorcall(exit_func, stack + 1,
                                       3 | PY_VECTORCALL_ARGUMENTS_OFFSET, NULL);
-            if (res == NULL) goto error;
+            if (res == NULL) JUMP_TO_LABEL(error);
             stack_pointer[0] = res;
             stack_pointer += 1;
             DISPATCH();
         }
 
         TARGET(YIELD_VALUE) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = YIELD_VALUE;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(YIELD_VALUE);
@@ -6247,7 +7469,7 @@
             // The compiler treats any exception raised here as a failed close()
             // or throw() call.
             #if TIER_ONE
-            assert(frame != &entry_frame);
+            assert(frame->owner != FRAME_OWNED_BY_CSTACK);
             #endif
             frame->instr_ptr++;
             PyGenObject *gen = _PyFrame_GetGenerator(frame);

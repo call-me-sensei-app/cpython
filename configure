@@ -1125,6 +1125,7 @@ with_platlibdir
 with_wheel_pkg_dir
 with_readline
 with_computed_gotos
+with_tail_call_interp
 with_ensurepip
 with_openssl
 with_openssl_rpath
@@ -27779,6 +27780,59 @@ case "$ac_cv_computed_gotos" in yes*)
 printf "%s\n" "#define HAVE_COMPUTED_GOTOS 1" >>confdefs.h
 
 esac
+
+# Check for --with-tail-call-interp (backported from CPython 3.14, gh-128563)
+{ printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking for --with-tail-call-interp" >&5
+printf %s "checking for --with-tail-call-interp... " >&6; }
+if test ${with_tail_call_interp+y}
+then :
+  withval=$with_tail_call_interp;
+if test "$withval" = yes
+then
+  { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: yes" >&5
+printf "%s\n" "yes" >&6; }
+  { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking whether $CC supports tail-calling interpreter" >&5
+printf %s "checking whether $CC supports tail-calling interpreter... " >&6; }
+  if test ${ac_cv_tail_call_interp+y}
+  then :
+    printf %s "(cached) " >&6
+  else $as_nop
+    cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+#if !defined(__has_attribute) || !__has_attribute(musttail) || !__has_attribute(preserve_none)
+#error "tail-calling interpreter requires musttail and preserve_none"
+#endif
+__attribute__((preserve_none)) static int tc_a(int x);
+__attribute__((preserve_none)) static int tc_b(int x) { __attribute__((musttail)) return tc_a(x + 1); }
+__attribute__((preserve_none)) static int tc_a(int x) { return x; }
+int main(void) { return tc_b(0); }
+_ACEOF
+    if ac_fn_c_try_compile "$LINENO"
+    then :
+      ac_cv_tail_call_interp=yes
+    else $as_nop
+      ac_cv_tail_call_interp=no
+    fi
+    rm -f core conftest.err conftest.$ac_objext conftest.beam conftest.$ac_ext
+  fi
+  { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: $ac_cv_tail_call_interp" >&5
+printf "%s\n" "$ac_cv_tail_call_interp" >&6; }
+  if test "$ac_cv_tail_call_interp" = yes
+  then
+    printf "%s\n" "#define Py_TAIL_CALL_INTERP 1" >>confdefs.h
+  else
+    as_fn_error $? "--with-tail-call-interp requires a compiler supporting musttail and preserve_none" "$LINENO" 5
+  fi
+elif test "$withval" = no
+then
+  printf "%s\n" "#define Py_TAIL_CALL_INTERP 0" >>confdefs.h
+  { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: no" >&5
+printf "%s\n" "no" >&6; }
+fi
+else $as_nop
+  { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: no" >&5
+printf "%s\n" "no" >&6; }
+fi
 
 case $ac_sys_system in
 AIX*)

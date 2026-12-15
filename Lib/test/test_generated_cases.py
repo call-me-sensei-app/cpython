@@ -127,6 +127,10 @@ class TestGeneratedCases(unittest.TestCase):
     """
         output = """
         TARGET(OP) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = OP;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(OP);
@@ -144,6 +148,10 @@ class TestGeneratedCases(unittest.TestCase):
     """
         output = """
         TARGET(OP) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = OP;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(OP);
@@ -164,6 +172,10 @@ class TestGeneratedCases(unittest.TestCase):
     """
         output = """
         TARGET(OP) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = OP;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(OP);
@@ -184,6 +196,10 @@ class TestGeneratedCases(unittest.TestCase):
     """
         output = """
         TARGET(OP) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = OP;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(OP);
@@ -205,6 +221,10 @@ class TestGeneratedCases(unittest.TestCase):
     """
         output = """
         TARGET(OP) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = OP;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(OP);
@@ -229,6 +249,10 @@ class TestGeneratedCases(unittest.TestCase):
     """
         output = """
         TARGET(OP) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = OP;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(OP);
@@ -256,6 +280,10 @@ class TestGeneratedCases(unittest.TestCase):
     """
         output = """
         TARGET(OP1) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = OP1;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(OP1);
@@ -268,6 +296,10 @@ class TestGeneratedCases(unittest.TestCase):
         }
 
         TARGET(OP3) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = OP3;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(OP3);
@@ -291,10 +323,14 @@ class TestGeneratedCases(unittest.TestCase):
     """
         output = """
         TARGET(OP) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = OP;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(OP);
-            if (cond) goto label;
+            if (cond) JUMP_TO_LABEL(label);
             DISPATCH();
         }
     """
@@ -308,10 +344,14 @@ class TestGeneratedCases(unittest.TestCase):
     """
         output = """
         TARGET(OP) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = OP;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(OP);
-            if (cond) goto label;
+            if (cond) JUMP_TO_LABEL(label);
             // Comment is ok
             DISPATCH();
         }
@@ -326,6 +366,10 @@ class TestGeneratedCases(unittest.TestCase):
     """
         output = """
         TARGET(OP) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = OP;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(OP);
@@ -334,7 +378,7 @@ class TestGeneratedCases(unittest.TestCase):
             PyObject *res;
             right = stack_pointer[-1];
             left = stack_pointer[-2];
-            if (cond) goto pop_2_label;
+            if (cond) JUMP_TO_LABEL(pop_2_label);
             stack_pointer[-2] = res;
             stack_pointer += -1;
             DISPATCH();
@@ -349,6 +393,10 @@ class TestGeneratedCases(unittest.TestCase):
     """
         output = """
         TARGET(OP) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = OP;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             (void)this_instr;
             next_instr += 4;
@@ -373,6 +421,10 @@ class TestGeneratedCases(unittest.TestCase):
     """
         output = """
         TARGET(OP) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = OP;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(OP);
@@ -397,6 +449,10 @@ class TestGeneratedCases(unittest.TestCase):
     """
         output = """
         TARGET(OP) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = OP;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 6;
             INSTRUCTION_STATS(OP);
@@ -429,6 +485,10 @@ class TestGeneratedCases(unittest.TestCase):
         }
 
         TARGET(OP1) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = OP1;
+            (void)opcode;
+            #endif
             _Py_CODEUNIT *this_instr = frame->instr_ptr = next_instr;
             (void)this_instr;
             next_instr += 2;
@@ -444,6 +504,10 @@ class TestGeneratedCases(unittest.TestCase):
         }
 
         TARGET(OP3) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = OP3;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 6;
             INSTRUCTION_STATS(OP3);
@@ -472,6 +536,10 @@ class TestGeneratedCases(unittest.TestCase):
     """
         output = """
         TARGET(OP) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = OP;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 4;
             INSTRUCTION_STATS(OP);
@@ -494,6 +562,10 @@ class TestGeneratedCases(unittest.TestCase):
     """
         output = """
         TARGET(OP1) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = OP1;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(OP1);
@@ -513,6 +585,10 @@ class TestGeneratedCases(unittest.TestCase):
     """
         output = """
         TARGET(OP1) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = OP1;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(OP1);
@@ -529,6 +605,10 @@ class TestGeneratedCases(unittest.TestCase):
     """
         output = """
         TARGET(OP) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = OP;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(OP);
@@ -553,6 +633,10 @@ class TestGeneratedCases(unittest.TestCase):
     """
         output = """
         TARGET(OP) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = OP;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(OP);
@@ -577,6 +661,10 @@ class TestGeneratedCases(unittest.TestCase):
     """
         output = """
         TARGET(OP) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = OP;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(OP);
@@ -599,6 +687,10 @@ class TestGeneratedCases(unittest.TestCase):
     """
         output = """
         TARGET(OP) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = OP;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(OP);
@@ -606,7 +698,7 @@ class TestGeneratedCases(unittest.TestCase):
             PyObject *extra;
             values = &stack_pointer[-oparg];
             extra = stack_pointer[-1 - oparg];
-            if (oparg == 0) { stack_pointer += -1 - oparg; goto somewhere; }
+            if (oparg == 0) { stack_pointer += -1 - oparg; JUMP_TO_LABEL(somewhere); }
             stack_pointer += -1 - oparg;
             DISPATCH();
         }
@@ -621,6 +713,10 @@ class TestGeneratedCases(unittest.TestCase):
     """
         output = """
         TARGET(OP) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = OP;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(OP);
@@ -655,6 +751,10 @@ class TestGeneratedCases(unittest.TestCase):
     """
         output = """
         TARGET(M) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = M;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(M);
@@ -696,6 +796,10 @@ class TestGeneratedCases(unittest.TestCase):
         """
         output = """
         TARGET(M) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = M;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(M);
@@ -728,6 +832,10 @@ class TestGeneratedCases(unittest.TestCase):
         """
         output = """
         TARGET(OP) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = OP;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(OP);
@@ -749,6 +857,10 @@ class TestGeneratedCases(unittest.TestCase):
         """
         output = """
         TARGET(M) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = M;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(M);
@@ -766,6 +878,10 @@ class TestGeneratedCases(unittest.TestCase):
         """
         output = """
         TARGET(OP) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = OP;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(OP);
@@ -784,6 +900,10 @@ class TestGeneratedCases(unittest.TestCase):
         """
         output = """
         TARGET(M) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = M;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(M);
@@ -832,6 +952,10 @@ class TestGeneratedCases(unittest.TestCase):
         """
         output = """
         TARGET(TEST) {
+            #if defined(Py_TAIL_CALL_INTERP) && Py_TAIL_CALL_INTERP
+            uint8_t opcode = TEST;
+            (void)opcode;
+            #endif
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(TEST);
@@ -855,7 +979,7 @@ class TestGeneratedCases(unittest.TestCase):
             k = b;
             j = a;
             {
-                if (cond) goto pop_2_error;
+                if (cond) JUMP_TO_LABEL(pop_2_error);
             }
             stack_pointer += -2;
             DISPATCH();

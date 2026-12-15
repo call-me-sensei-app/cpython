@@ -7050,6 +7050,45 @@ case "$ac_cv_computed_gotos" in yes*)
   [Define if the C compiler supports computed gotos.])
 esac
 
+# Check for --with-tail-call-interp (backported from CPython 3.14, gh-128563)
+AC_MSG_CHECKING([for --with-tail-call-interp])
+AC_ARG_WITH(
+  [tail-call-interp],
+  [AS_HELP_STRING(
+    [--with-tail-call-interp],
+    [enable tail-calling interpreter in evaluation loop (requires clang with musttail and preserve_none)]
+  )],
+[
+if test "$withval" = yes
+then
+  AC_MSG_RESULT([yes])
+  AC_CACHE_CHECK([whether $CC supports tail-calling interpreter], [ac_cv_tail_call_interp],
+  [AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[
+#if !defined(__has_attribute) || !__has_attribute(musttail) || !__has_attribute(preserve_none)
+#error "tail-calling interpreter requires musttail and preserve_none"
+#endif
+__attribute__((preserve_none)) static int tc_a(int x);
+__attribute__((preserve_none)) static int tc_b(int x) { __attribute__((musttail)) return tc_a(x + 1); }
+__attribute__((preserve_none)) static int tc_a(int x) { return x; }
+  ]], [[return tc_b(0);]])],
+  [ac_cv_tail_call_interp=yes],
+  [ac_cv_tail_call_interp=no])])
+  if test "$ac_cv_tail_call_interp" = yes
+  then
+    AC_DEFINE([Py_TAIL_CALL_INTERP], [1],
+    [Define if you want to use the tail-calling interpreter in CPython.])
+  else
+    AC_MSG_ERROR([--with-tail-call-interp requires a compiler supporting musttail and preserve_none])
+  fi
+elif test "$withval" = no
+then
+  AC_DEFINE([Py_TAIL_CALL_INTERP], [0],
+  [Define if you want to use the tail-calling interpreter in CPython.])
+  AC_MSG_RESULT([no])
+fi
+],
+[AC_MSG_RESULT([no])])
+
 case $ac_sys_system in
 AIX*)
   AC_DEFINE([HAVE_BROKEN_PIPE_BUF], [1],

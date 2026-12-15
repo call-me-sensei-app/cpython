@@ -92,10 +92,11 @@ def replace_error(
         offset = None
         out.emit(f"{{ stack_pointer += {c_offset}; ")
         close = "; }\n"
-    out.emit("goto ")
+    out.emit("JUMP_TO_LABEL(")
     if offset:
         out.emit(f"pop_{offset}_")
     out.emit(label)
+    out.emit(")")
     out.emit(close)
 
 
@@ -110,7 +111,7 @@ def replace_error_no_pop(
     next(tkn_iter)  # LPAREN
     next(tkn_iter)  # RPAREN
     next(tkn_iter)  # Semi colon
-    out.emit_at("goto error;", tkn)
+    out.emit_at("JUMP_TO_LABEL(error);", tkn)
 
 
 def replace_decrefs(
@@ -185,6 +186,20 @@ ReplacementFunctionType = Callable[
 ]
 
 
+TIER1_LABELS = frozenset({
+    "start_frame",
+    "resume_frame",
+    "pop_4_error",
+    "pop_3_error",
+    "pop_2_error",
+    "pop_1_error",
+    "error",
+    "exception_unwind",
+    "exit_unwind",
+    "resume_with_error",
+})
+
+
 def emit_tokens(
     out: CWriter,
     uop: Uop,
@@ -193,6 +208,7 @@ def emit_tokens(
     replacement_functions: Mapping[
         str, ReplacementFunctionType
     ] = REPLACEMENT_FUNCTIONS,
+    rewrite_tier1_gotos: bool = False,
 ) -> None:
     tkns = uop.body[1:-1]
     if not tkns:
@@ -200,7 +216,14 @@ def emit_tokens(
     tkn_iter = iter(tkns)
     out.start_line()
     for tkn in tkn_iter:
-        if tkn.kind == "IDENTIFIER" and tkn.text in replacement_functions:
+        if rewrite_tier1_gotos and tkn.kind == "GOTO":
+            label_tkn = next(tkn_iter)
+            if label_tkn.text in TIER1_LABELS:
+                out.emit_at(f"JUMP_TO_LABEL({label_tkn.text})", tkn)
+            else:
+                out.emit(tkn)
+                out.emit(label_tkn)
+        elif tkn.kind == "IDENTIFIER" and tkn.text in replacement_functions:
             replacement_functions[tkn.text](out, tkn, tkn_iter, uop, stack, inst)
         else:
             out.emit(tkn)
