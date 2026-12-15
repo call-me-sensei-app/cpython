@@ -141,6 +141,31 @@ def _build_workloads():
             n += len(json.loads(scene_json_str))
         return n
 
+    long_str_payload = [
+        {
+            "id": f"doc_{i:04d}",
+            "body": (
+                f"The quick brown fox jumps over the lazy dog in record {i:04d}. "
+                "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod "
+                "tempor incididunt ut labore et dolore magna aliqua. "
+            ) * 8,
+        }
+        for i in range(120)
+    ]
+    long_str_json = json.dumps(long_str_payload, separators=(",", ":"))
+
+    def bench_json_loads_longstr():
+        n = 0
+        for _ in range(25):
+            n += len(json.loads(long_str_json))
+        return n
+
+    def bench_json_dumps_longstr():
+        out = ""
+        for _ in range(25):
+            out = json.dumps(long_str_payload, separators=(",", ":"))
+        return len(out)
+
     # 4. UTF-8 / ASCII decode (1 MiB clean ASCII, unaligned slice + 128B small strings)
     big_ascii_buf = bytearray(b"abcdefghijklmnopqrstuvwxyz0123456789_:/.-=ABCDEFGHIJKLMNOPQRSTUVWXYZ" * 16000)
     big_ascii_unaligned = bytes(memoryview(big_ascii_buf)[3:3 + 1048576])
@@ -219,7 +244,9 @@ def _build_workloads():
         ("pure_py_recursion", bench_recursion),
         ("json_dumps_ascii", bench_json_dumps_ascii),
         ("json_dumps_utf8", bench_json_dumps_utf8),
+        ("json_dumps_longstr", bench_json_dumps_longstr),
         ("json_loads", bench_json_loads),
+        ("json_loads_longstr", bench_json_loads_longstr),
         ("utf8_decode_1mb", bench_utf8_decode_1mb),
         ("utf8_decode_small", bench_utf8_decode_small),
         ("zlib_compress_l6", bench_zlib_compress),

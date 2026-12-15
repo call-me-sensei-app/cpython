@@ -103,9 +103,14 @@ def _bench_json_unicode_and_zlib():
         gz = gzip.compress(blob, compresslevel=3)
         assert gzip.decompress(gz) == blob
         decoded = raw.decode("utf-8")
-        parsed1 = json.loads(s_ascii)
+        # Train predominantly on 1-byte ASCII JSON (matching real-world traffic)
+        # while still covering 2-byte Unicode strings so PGO lays out the 1-byte
+        # fast path as fallthrough in _json's scanner/encoder.
+        for _ in range(5):
+            parsed1 = json.loads(s_ascii)
+            assert len(parsed1) == 600
         parsed2 = json.loads(decoded)
-        assert len(parsed1) == len(parsed2) == 600
+        assert len(parsed2) == 600
 
     # Pure ASCII + mixed UTF-8 decode across aligned & unaligned slices
     ascii_buf = (b"abcdefghijklmnopqrstuvwxyz0123456789_:/.-=" * 4000)

@@ -26,8 +26,8 @@
 #  define JSON_SIMD_SSE2 1
 #endif
 
-static inline Py_ssize_t
-json_find_first_special_scan(const Py_UCS1 *data, Py_ssize_t i, Py_ssize_t len, int strict)
+static Py_NO_INLINE Py_ssize_t
+json_find_first_special_scan_simd(const Py_UCS1 *data, Py_ssize_t i, Py_ssize_t len, int strict)
 {
 #if defined(JSON_SIMD_NEON)
     const uint8x16_t v_quote = vdupq_n_u8('"');
@@ -101,6 +101,31 @@ json_find_first_special_scan(const Py_UCS1 *data, Py_ssize_t i, Py_ssize_t len, 
         }
     }
 #endif
+    if (strict) {
+        for (; i < len; i++) {
+            Py_UCS1 c = data[i];
+            if (c == '"' || c == '\\' || c <= 0x1f) {
+                return i;
+            }
+        }
+    }
+    else {
+        for (; i < len; i++) {
+            Py_UCS1 c = data[i];
+            if (c == '"' || c == '\\') {
+                return i;
+            }
+        }
+    }
+    return len;
+}
+
+static inline Py_ssize_t
+json_find_first_special_scan(const Py_UCS1 *data, Py_ssize_t i, Py_ssize_t len, int strict)
+{
+    if (len - i >= 16) {
+        return json_find_first_special_scan_simd(data, i, len, strict);
+    }
     if (strict) {
         for (; i < len; i++) {
             Py_UCS1 c = data[i];
@@ -680,39 +705,27 @@ _build_rval_index_tuple(PyObject *rval, Py_ssize_t idx) {
     return tpl;
 }
 
-static PyObject *
-scanstring_unicode(PyObject *pystr, Py_ssize_t end, int strict, Py_ssize_t *next_end_ptr)
+static Py_NO_INLINE PyObject *
+scanstring_unicode_escaped(PyObject *pystr, Py_ssize_t begin, Py_ssize_t end,
+                           Py_ssize_t first_escape, int strict,
+                           Py_ssize_t *next_end_ptr)
 {
-    /* Read the JSON string from PyUnicode pystr.
-    end is the index of the first character after the quote.
-    if strict is zero then literal control characters are allowed
-    *next_end_ptr is a return-by-reference index of the character
-        after the end quote
-
-    Return value is a new PyUnicode
-    */
     PyObject *rval = NULL;
-    Py_ssize_t len;
-    Py_ssize_t begin = end - 1;
-    Py_ssize_t next /* = begin */;
-    const void *buf;
-    int kind;
+    Py_ssize_t len = PyUnicode_GET_LENGTH(pystr);
+    const void *buf = PyUnicode_DATA(pystr);
+    int kind = PyUnicode_KIND(pystr);
+    Py_ssize_t next = first_escape;
+    Py_UCS4 c = '\\';
 
     _PyUnicodeWriter writer;
     _PyUnicodeWriter_Init(&writer);
     writer.overallocate = 1;
 
-    len = PyUnicode_GET_LENGTH(pystr);
-    buf = PyUnicode_DATA(pystr);
-    kind = PyUnicode_KIND(pystr);
+    goto handle_chunk;
 
-    if (end < 0 || len < end) {
-        PyErr_SetString(PyExc_ValueError, "end is out of bounds");
-        goto bail;
-    }
     while (1) {
         /* Find the end of the string or the next escape */
-        Py_UCS4 c = 0;
+        c = 0;
         if (kind == PyUnicode_1BYTE_KIND) {
             const Py_UCS1 *data = (const Py_UCS1 *)buf;
             next = json_find_first_special_scan(data, end, len, strict);
@@ -725,7 +738,6 @@ scanstring_unicode(PyObject *pystr, Py_ssize_t end, int strict, Py_ssize_t *next
             }
         }
         else {
-            // Use tight scope variable to help register allocation.
             Py_UCS4 d = 0;
             for (next = end; next < len; next++) {
                 d = PyUnicode_READ(kind, buf, next);
@@ -740,22 +752,12 @@ scanstring_unicode(PyObject *pystr, Py_ssize_t end, int strict, Py_ssize_t *next
             c = d;
         }
 
-        if (c == '"') {
-            // Fast path for simple case.
-            if (writer.buffer == NULL) {
-                PyObject *ret = PyUnicode_Substring(pystr, end, next);
-                if (ret == NULL) {
-                    goto bail;
-                }
-                *next_end_ptr = next + 1;;
-                return ret;
-            }
-        }
-        else if (c != '\\') {
+        if (c != '"' && c != '\\') {
             raise_errmsg("Unterminated string starting at", pystr, begin);
             goto bail;
         }
 
+    handle_chunk:
         /* Pick up this chunk if it's not zero length */
         if (next != end) {
             if (_PyUnicodeWriter_WriteSubstring(&writer, pystr, end, next) < 0) {
@@ -861,6 +863,91 @@ scanstring_unicode(PyObject *pystr, Py_ssize_t end, int strict, Py_ssize_t *next
 bail:
     *next_end_ptr = -1;
     _PyUnicodeWriter_Dealloc(&writer);
+    return NULL;
+}
+
+static PyObject *
+scanstring_unicode(PyObject *pystr, Py_ssize_t end, int strict, Py_ssize_t *next_end_ptr)
+{
+    /* Read the JSON string from PyUnicode pystr.
+    end is the index of the first character after the quote.
+    if strict is zero then literal control characters are allowed
+    *next_end_ptr is a return-by-reference index of the character
+        after the end quote
+
+    Return value is a new PyUnicode
+    */
+    Py_ssize_t len = PyUnicode_GET_LENGTH(pystr);
+    const void *buf = PyUnicode_DATA(pystr);
+    int kind = PyUnicode_KIND(pystr);
+    Py_ssize_t begin = end - 1;
+    Py_ssize_t next;
+    Py_UCS4 c = 0;
+
+    if (end < 0 || len < end) {
+        PyErr_SetString(PyExc_ValueError, "end is out of bounds");
+        *next_end_ptr = -1;
+        return NULL;
+    }
+
+    if (kind == PyUnicode_1BYTE_KIND) {
+        const Py_UCS1 *data = (const Py_UCS1 *)buf;
+        Py_ssize_t limit = len - end > 32 ? end + 32 : len;
+        for (next = end; next < limit; next++) {
+            Py_UCS1 ch = data[next];
+            if (ch == '"' || ch == '\\') {
+                c = ch;
+                goto found;
+            }
+            if (ch <= 0x1f && strict) {
+                raise_errmsg("Invalid control character at", pystr, next);
+                *next_end_ptr = -1;
+                return NULL;
+            }
+        }
+        if (next < len) {
+            next = json_find_first_special_scan_simd(data, next, len, strict);
+            if (next < len) {
+                c = data[next];
+                if (c <= 0x1f && strict) {
+                    raise_errmsg("Invalid control character at", pystr, next);
+                    *next_end_ptr = -1;
+                    return NULL;
+                }
+            }
+        }
+    }
+    else {
+        Py_UCS4 d = 0;
+        for (next = end; next < len; next++) {
+            d = PyUnicode_READ(kind, buf, next);
+            if (d == '"' || d == '\\') {
+                break;
+            }
+            if (d <= 0x1f && strict) {
+                raise_errmsg("Invalid control character at", pystr, next);
+                *next_end_ptr = -1;
+                return NULL;
+            }
+        }
+        c = d;
+    }
+
+found:
+    if (c == '"') {
+        PyObject *ret = PyUnicode_Substring(pystr, end, next);
+        if (ret == NULL) {
+            *next_end_ptr = -1;
+            return NULL;
+        }
+        *next_end_ptr = next + 1;
+        return ret;
+    }
+    if (c == '\\') {
+        return scanstring_unicode_escaped(pystr, begin, end, next, strict, next_end_ptr);
+    }
+    raise_errmsg("Unterminated string starting at", pystr, begin);
+    *next_end_ptr = -1;
     return NULL;
 }
 

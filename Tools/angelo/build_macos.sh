@@ -195,7 +195,7 @@ make install
 
 if [[ "$SEAL_BYTECODE" == "1" ]]; then
     echo "Sealing stdlib bytecode (PEP 552 checked-hash + .python_sealed_bytecode)..."
-    "$PREFIX/bin/python3.13" -m compileall -q -f --invalidation-mode=checked-hash "$PREFIX/lib/python3.13"
+    "$PREFIX/bin/python3.13" -m compileall -q -f -x '/test/' --invalidation-mode=checked-hash "$PREFIX/lib/python3.13"
     printf "sealed\n" > "$PREFIX/.python_sealed_bytecode"
 fi
 
