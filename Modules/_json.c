@@ -15,6 +15,165 @@
 #include "pycore_global_strings.h"  // _Py_ID()
 #include <stdbool.h>                // bool
 
+#if (defined(__ARM_NEON) || defined(__aarch64__)) && PY_LITTLE_ENDIAN && (defined(__GNUC__) || defined(__clang__))
+#  include <arm_neon.h>
+#  define JSON_SIMD_NEON 1
+#elif defined(__SSE2__) || (defined(_MSC_VER) && defined(_M_X64))
+#  include <emmintrin.h>
+#  ifdef _MSC_VER
+#    include <intrin.h>
+#  endif
+#  define JSON_SIMD_SSE2 1
+#endif
+
+static inline Py_ssize_t
+json_find_first_special_scan(const Py_UCS1 *data, Py_ssize_t i, Py_ssize_t len, int strict)
+{
+#if defined(JSON_SIMD_NEON)
+    const uint8x16_t v_quote = vdupq_n_u8('"');
+    const uint8x16_t v_bslash = vdupq_n_u8('\\');
+    if (strict) {
+        const uint8x16_t v_ctrl = vdupq_n_u8(0x20);
+        while (i + 16 <= len) {
+            uint8x16_t v = vld1q_u8(data + i);
+            uint8x16_t hit = vorrq_u8(
+                vorrq_u8(vceqq_u8(v, v_quote), vceqq_u8(v, v_bslash)),
+                vcltq_u8(v, v_ctrl));
+            uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(hit), 4);
+            uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
+            if (mask != 0) {
+                return i + (__builtin_ctzll(mask) >> 2);
+            }
+            i += 16;
+        }
+    }
+    else {
+        while (i + 16 <= len) {
+            uint8x16_t v = vld1q_u8(data + i);
+            uint8x16_t hit = vorrq_u8(vceqq_u8(v, v_quote), vceqq_u8(v, v_bslash));
+            uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(hit), 4);
+            uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
+            if (mask != 0) {
+                return i + (__builtin_ctzll(mask) >> 2);
+            }
+            i += 16;
+        }
+    }
+#elif defined(JSON_SIMD_SSE2)
+    const __m128i v_quote = _mm_set1_epi8('"');
+    const __m128i v_bslash = _mm_set1_epi8('\\');
+    if (strict) {
+        const __m128i v_ctrl_mask = _mm_set1_epi8((char)0xE0);
+        const __m128i v_zero = _mm_setzero_si128();
+        while (i + 16 <= len) {
+            __m128i v = _mm_loadu_si128((const __m128i *)(data + i));
+            __m128i hit = _mm_or_si128(
+                _mm_or_si128(_mm_cmpeq_epi8(v, v_quote), _mm_cmpeq_epi8(v, v_bslash)),
+                _mm_cmpeq_epi8(_mm_and_si128(v, v_ctrl_mask), v_zero));
+            int mask = _mm_movemask_epi8(hit);
+            if (mask != 0) {
+#  ifdef _MSC_VER
+                unsigned long idx;
+                _BitScanForward(&idx, (unsigned long)mask);
+                return i + (Py_ssize_t)idx;
+#  else
+                return i + __builtin_ctz((unsigned int)mask);
+#  endif
+            }
+            i += 16;
+        }
+    }
+    else {
+        while (i + 16 <= len) {
+            __m128i v = _mm_loadu_si128((const __m128i *)(data + i));
+            __m128i hit = _mm_or_si128(_mm_cmpeq_epi8(v, v_quote), _mm_cmpeq_epi8(v, v_bslash));
+            int mask = _mm_movemask_epi8(hit);
+            if (mask != 0) {
+#  ifdef _MSC_VER
+                unsigned long idx;
+                _BitScanForward(&idx, (unsigned long)mask);
+                return i + (Py_ssize_t)idx;
+#  else
+                return i + __builtin_ctz((unsigned int)mask);
+#  endif
+            }
+            i += 16;
+        }
+    }
+#endif
+    if (strict) {
+        for (; i < len; i++) {
+            Py_UCS1 c = data[i];
+            if (c == '"' || c == '\\' || c <= 0x1f) {
+                return i;
+            }
+        }
+    }
+    else {
+        for (; i < len; i++) {
+            Py_UCS1 c = data[i];
+            if (c == '"' || c == '\\') {
+                return i;
+            }
+        }
+    }
+    return len;
+}
+
+static inline Py_ssize_t
+json_find_first_escape_ascii(const Py_UCS1 *data, Py_ssize_t i, Py_ssize_t len)
+{
+#if defined(JSON_SIMD_NEON)
+    const uint8x16_t v_quote = vdupq_n_u8('"');
+    const uint8x16_t v_bslash = vdupq_n_u8('\\');
+    const uint8x16_t v_space = vdupq_n_u8(0x20);
+    const uint8x16_t v_range = vdupq_n_u8(0x5f); /* (uint8_t)(c - 0x20) >= 0x5f iff c < 0x20 || c >= 0x7f */
+    while (i + 16 <= len) {
+        uint8x16_t v = vld1q_u8(data + i);
+        uint8x16_t out_of_range = vcgeq_u8(vsubq_u8(v, v_space), v_range);
+        uint8x16_t hit = vorrq_u8(
+            vorrq_u8(vceqq_u8(v, v_quote), vceqq_u8(v, v_bslash)),
+            out_of_range);
+        uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(hit), 4);
+        uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
+        if (mask != 0) {
+            return i + (__builtin_ctzll(mask) >> 2);
+        }
+        i += 16;
+    }
+#elif defined(JSON_SIMD_SSE2)
+    const __m128i v_quote = _mm_set1_epi8('"');
+    const __m128i v_bslash = _mm_set1_epi8('\\');
+    const __m128i v_bias = _mm_set1_epi8(0x60);    /* (int8_t)(c + 0x60) > -34 iff c < 0x20 || c >= 0x7f */
+    const __m128i v_limit = _mm_set1_epi8((char)0xde); /* -34 */
+    while (i + 16 <= len) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(data + i));
+        __m128i out_of_range = _mm_cmpgt_epi8(_mm_add_epi8(v, v_bias), v_limit);
+        __m128i hit = _mm_or_si128(
+            _mm_or_si128(_mm_cmpeq_epi8(v, v_quote), _mm_cmpeq_epi8(v, v_bslash)),
+            out_of_range);
+        int mask = _mm_movemask_epi8(hit);
+        if (mask != 0) {
+#  ifdef _MSC_VER
+            unsigned long idx;
+            _BitScanForward(&idx, (unsigned long)mask);
+            return i + (Py_ssize_t)idx;
+#  else
+            return i + __builtin_ctz((unsigned int)mask);
+#  endif
+        }
+        i += 16;
+    }
+#endif
+    for (; i < len; i++) {
+        Py_UCS1 c = data[i];
+        if (c < ' ' || c > '~' || c == '"' || c == '\\') {
+            return i;
+        }
+    }
+    return len;
+}
+
 
 typedef struct _PyScannerObject {
     PyObject_HEAD
@@ -155,6 +314,90 @@ ascii_escape_unicode(PyObject *pystr)
     input = PyUnicode_DATA(pystr);
     kind = PyUnicode_KIND(pystr);
 
+    if (kind == PyUnicode_1BYTE_KIND) {
+        const Py_UCS1 *data = (const Py_UCS1 *)input;
+        Py_ssize_t first = json_find_first_escape_ascii(data, 0, input_chars);
+        if (first == input_chars) {
+            if (input_chars > PY_SSIZE_T_MAX - 2) {
+                PyErr_SetString(PyExc_OverflowError, "string is too long to escape");
+                return NULL;
+            }
+            rval = PyUnicode_New(input_chars + 2, 127);
+            if (rval == NULL) {
+                return NULL;
+            }
+            output = PyUnicode_1BYTE_DATA(rval);
+            output[0] = '"';
+            if (input_chars > 0) {
+                memcpy(output + 1, data, (size_t)input_chars);
+            }
+            output[input_chars + 1] = '"';
+#ifdef Py_DEBUG
+            assert(_PyUnicode_CheckConsistency(rval, 1));
+#endif
+            return rval;
+        }
+
+        if (first > PY_SSIZE_T_MAX - 2) {
+            PyErr_SetString(PyExc_OverflowError, "string is too long to escape");
+            return NULL;
+        }
+        output_size = 2 + first;
+        i = first;
+        while (i < input_chars) {
+            Py_UCS1 c = data[i];
+            Py_ssize_t d;
+            switch (c) {
+            case '\\': case '"': case '\b': case '\f':
+            case '\n': case '\r': case '\t':
+                d = 2; break;
+            default:
+                d = 6;
+            }
+            if (output_size > PY_SSIZE_T_MAX - d) {
+                PyErr_SetString(PyExc_OverflowError, "string is too long to escape");
+                return NULL;
+            }
+            output_size += d;
+            Py_ssize_t next = json_find_first_escape_ascii(data, i + 1, input_chars);
+            Py_ssize_t run = next - (i + 1);
+            if (output_size > PY_SSIZE_T_MAX - run) {
+                PyErr_SetString(PyExc_OverflowError, "string is too long to escape");
+                return NULL;
+            }
+            output_size += run;
+            i = next;
+        }
+
+        rval = PyUnicode_New(output_size, 127);
+        if (rval == NULL) {
+            return NULL;
+        }
+        output = PyUnicode_1BYTE_DATA(rval);
+        chars = 0;
+        output[chars++] = '"';
+        if (first > 0) {
+            memcpy(output + chars, data, (size_t)first);
+            chars += first;
+        }
+        i = first;
+        while (i < input_chars) {
+            chars = ascii_escape_unichar(data[i], output, chars);
+            Py_ssize_t next = json_find_first_escape_ascii(data, i + 1, input_chars);
+            Py_ssize_t run = next - (i + 1);
+            if (run > 0) {
+                memcpy(output + chars, data + i + 1, (size_t)run);
+                chars += run;
+            }
+            i = next;
+        }
+        output[chars++] = '"';
+#ifdef Py_DEBUG
+        assert(_PyUnicode_CheckConsistency(rval, 1));
+#endif
+        return rval;
+    }
+
     /* Compute the output size */
     for (i = 0, output_size = 2; i < input_chars; i++) {
         Py_UCS4 c = PyUnicode_READ(kind, input, i);
@@ -218,6 +461,90 @@ escape_unicode(PyObject *pystr)
     input_chars = PyUnicode_GET_LENGTH(pystr);
     input = PyUnicode_DATA(pystr);
     kind = PyUnicode_KIND(pystr);
+
+    if (kind == PyUnicode_1BYTE_KIND) {
+        const Py_UCS1 *data = (const Py_UCS1 *)input;
+        Py_ssize_t first = json_find_first_special_scan(data, 0, input_chars, 1);
+        if (first == input_chars) {
+            if (input_chars > PY_SSIZE_T_MAX - 2) {
+                PyErr_SetString(PyExc_OverflowError, "string is too long to escape");
+                return NULL;
+            }
+            rval = PyUnicode_New(input_chars + 2, maxchar);
+            if (rval == NULL) {
+                return NULL;
+            }
+            Py_UCS1 *output = PyUnicode_1BYTE_DATA(rval);
+            output[0] = '"';
+            if (input_chars > 0) {
+                memcpy(output + 1, data, (size_t)input_chars);
+            }
+            output[input_chars + 1] = '"';
+#ifdef Py_DEBUG
+            assert(_PyUnicode_CheckConsistency(rval, 1));
+#endif
+            return rval;
+        }
+
+        if (first > PY_SSIZE_T_MAX - 2) {
+            PyErr_SetString(PyExc_OverflowError, "string is too long to escape");
+            return NULL;
+        }
+        output_size = 2 + first;
+        i = first;
+        while (i < input_chars) {
+            Py_UCS1 c = data[i];
+            Py_ssize_t d;
+            switch (c) {
+            case '\\': case '"': case '\b': case '\f':
+            case '\n': case '\r': case '\t':
+                d = 2; break;
+            default:
+                d = 6;
+            }
+            if (output_size > PY_SSIZE_T_MAX - d) {
+                PyErr_SetString(PyExc_OverflowError, "string is too long to escape");
+                return NULL;
+            }
+            output_size += d;
+            Py_ssize_t next = json_find_first_special_scan(data, i + 1, input_chars, 1);
+            Py_ssize_t run = next - (i + 1);
+            if (output_size > PY_SSIZE_T_MAX - run) {
+                PyErr_SetString(PyExc_OverflowError, "string is too long to escape");
+                return NULL;
+            }
+            output_size += run;
+            i = next;
+        }
+
+        rval = PyUnicode_New(output_size, maxchar);
+        if (rval == NULL) {
+            return NULL;
+        }
+        Py_UCS1 *output = PyUnicode_1BYTE_DATA(rval);
+        chars = 0;
+        output[chars++] = '"';
+        if (first > 0) {
+            memcpy(output + chars, data, (size_t)first);
+            chars += first;
+        }
+        i = first;
+        while (i < input_chars) {
+            chars = ascii_escape_unichar(data[i], output, chars);
+            Py_ssize_t next = json_find_first_special_scan(data, i + 1, input_chars, 1);
+            Py_ssize_t run = next - (i + 1);
+            if (run > 0) {
+                memcpy(output + chars, data + i + 1, (size_t)run);
+                chars += run;
+            }
+            i = next;
+        }
+        output[chars++] = '"';
+#ifdef Py_DEBUG
+        assert(_PyUnicode_CheckConsistency(rval, 1));
+#endif
+        return rval;
+    }
 
     /* Compute the output size */
     for (i = 0, output_size = 2; i < input_chars; i++) {
@@ -385,8 +712,19 @@ scanstring_unicode(PyObject *pystr, Py_ssize_t end, int strict, Py_ssize_t *next
     }
     while (1) {
         /* Find the end of the string or the next escape */
-        Py_UCS4 c;
-        {
+        Py_UCS4 c = 0;
+        if (kind == PyUnicode_1BYTE_KIND) {
+            const Py_UCS1 *data = (const Py_UCS1 *)buf;
+            next = json_find_first_special_scan(data, end, len, strict);
+            if (next < len) {
+                c = data[next];
+                if (c <= 0x1f && strict) {
+                    raise_errmsg("Invalid control character at", pystr, next);
+                    goto bail;
+                }
+            }
+        }
+        else {
             // Use tight scope variable to help register allocation.
             Py_UCS4 d = 0;
             for (next = end; next < len; next++) {
@@ -1379,6 +1717,57 @@ _steal_accumulate(_PyUnicodeWriter *writer, PyObject *stolen)
 }
 
 static int
+encoder_write_string(PyEncoderObject *s, _PyUnicodeWriter *writer, PyObject *obj)
+{
+    if (s->fast_encode != NULL && PyUnicode_KIND(obj) == PyUnicode_1BYTE_KIND) {
+        Py_ssize_t len = PyUnicode_GET_LENGTH(obj);
+        const Py_UCS1 *data = PyUnicode_1BYTE_DATA(obj);
+        Py_ssize_t first;
+        Py_UCS4 maxchar;
+        if (s->fast_encode == (PyCFunction)py_encode_basestring_ascii) {
+            first = json_find_first_escape_ascii(data, 0, len);
+            maxchar = 127;
+        }
+        else {
+            first = json_find_first_special_scan(data, 0, len, 1);
+            maxchar = PyUnicode_MAX_CHAR_VALUE(obj);
+        }
+        if (first == len) {
+            if (len > PY_SSIZE_T_MAX - 2) {
+                PyErr_SetString(PyExc_OverflowError, "string is too long to escape");
+                return -1;
+            }
+            if (_PyUnicodeWriter_Prepare(writer, len + 2, maxchar) < 0) {
+                return -1;
+            }
+            if (writer->kind == PyUnicode_1BYTE_KIND) {
+                Py_UCS1 *out = (Py_UCS1 *)writer->data + writer->pos;
+                out[0] = '"';
+                if (len > 0) {
+                    memcpy(out + 1, data, (size_t)len);
+                }
+                out[len + 1] = '"';
+                writer->pos += len + 2;
+                return 0;
+            }
+            if (_PyUnicodeWriter_WriteChar(writer, '"') < 0) {
+                return -1;
+            }
+            if (len > 0 && _PyUnicodeWriter_WriteStr(writer, obj) < 0) {
+                return -1;
+            }
+            return _PyUnicodeWriter_WriteChar(writer, '"');
+        }
+    }
+
+    PyObject *encoded = encoder_encode_string(s, obj);
+    if (encoded == NULL) {
+        return -1;
+    }
+    return _steal_accumulate(writer, encoded);
+}
+
+static int
 encoder_listencode_obj(PyEncoderObject *s, _PyUnicodeWriter *writer,
                        PyObject *obj, PyObject *newline_indent)
 {
@@ -1396,10 +1785,7 @@ encoder_listencode_obj(PyEncoderObject *s, _PyUnicodeWriter *writer,
       return _PyUnicodeWriter_WriteASCIIString(writer, "false", 5);
     }
     else if (PyUnicode_Check(obj)) {
-        PyObject *encoded = encoder_encode_string(s, obj);
-        if (encoded == NULL)
-            return -1;
-        return _steal_accumulate(writer, encoded);
+        return encoder_write_string(s, writer, obj);
     }
     else if (PyLong_Check(obj)) {
         PyObject *encoded = PyLong_Type.tp_repr(obj);
@@ -1483,7 +1869,6 @@ encoder_encode_key_value(PyEncoderObject *s, _PyUnicodeWriter *writer, bool *fir
                          PyObject *item_separator)
 {
     PyObject *keystr = NULL;
-    PyObject *encoded;
 
     if (PyUnicode_Check(key)) {
         keystr = Py_NewRef(key);
@@ -1529,13 +1914,9 @@ encoder_encode_key_value(PyEncoderObject *s, _PyUnicodeWriter *writer, bool *fir
         }
     }
 
-    encoded = encoder_encode_string(s, keystr);
+    int rv = encoder_write_string(s, writer, keystr);
     Py_DECREF(keystr);
-    if (encoded == NULL) {
-        return -1;
-    }
-
-    if (_steal_accumulate(writer, encoded) < 0) {
+    if (rv < 0) {
         return -1;
     }
     if (_PyUnicodeWriter_WriteStr(writer, s->key_separator) < 0) {
