@@ -76,6 +76,47 @@ def _make_relax_case():
 _relax_case = _make_relax_case()
 
 
+_SEALED_BYTECODE_MARKER_CACHE = None
+_SEALED_BYTECODE_PREFIX_CACHE = None
+
+if _MS_WINDOWS:
+    _ENV_SEALED_BYTECODE = 'PYTHONSEALEDBYTECODE'
+    _ENV_CHECK_BYTECODE = 'PYTHONCHECKBYTECODE'
+    _ENV_FALSE_VALUES = ('', '0', 'false', 'False', 'FALSE', 'no', 'No', 'NO')
+else:
+    _ENV_SEALED_BYTECODE = b'PYTHONSEALEDBYTECODE'
+    _ENV_CHECK_BYTECODE = b'PYTHONCHECKBYTECODE'
+    _ENV_FALSE_VALUES = (b'', b'0', b'false', b'False', b'FALSE', b'no', b'No', b'NO')
+
+
+def _sealed_bytecode_enabled():
+    """Return True if opt-in sealed bytecode mode is active.
+
+    Enabled via PYTHONSEALEDBYTECODE=1 or a .python_sealed_bytecode marker
+    in sys.prefix, unless overridden by PYTHONCHECKBYTECODE=1 or
+    --check-hash-based-pycs=always. When active, PEP 552 hash-based .pyc
+    files skip source stat/read/hash validation after magic+flags checks.
+    """
+    global _SEALED_BYTECODE_MARKER_CACHE, _SEALED_BYTECODE_PREFIX_CACHE
+    if _imp.check_hash_based_pycs == 'always':
+        return False
+    if not sys.flags.ignore_environment:
+        check_val = _os.environ.get(_ENV_CHECK_BYTECODE)
+        if check_val is not None and check_val not in _ENV_FALSE_VALUES:
+            return False
+        sealed_val = _os.environ.get(_ENV_SEALED_BYTECODE)
+        if sealed_val is not None:
+            return sealed_val not in _ENV_FALSE_VALUES
+    prefix = sys.prefix
+    if (_SEALED_BYTECODE_MARKER_CACHE is None or
+            _SEALED_BYTECODE_PREFIX_CACHE != prefix):
+        _SEALED_BYTECODE_PREFIX_CACHE = prefix
+        _SEALED_BYTECODE_MARKER_CACHE = bool(
+            prefix and _path_isfile(_path_join(prefix, '.python_sealed_bytecode'))
+        )
+    return _SEALED_BYTECODE_MARKER_CACHE
+
+
 def _pack_uint32(x):
     """Convert a 32-bit integer to little-endian."""
     return (int(x) & 0xFFFFFFFF).to_bytes(4, 'little')
@@ -1100,17 +1141,21 @@ class SourceLoader(_LoaderBasics):
         source_hash = None
         hash_based = False
         check_source = True
+        sealed = _sealed_bytecode_enabled()
         try:
             bytecode_path = cache_from_source(source_path)
         except NotImplementedError:
             bytecode_path = None
         else:
-            try:
-                st = self.path_stats(source_path)
-            except OSError:
-                pass
-            else:
-                source_mtime = int(st['mtime'])
+            st = None
+            if not sealed:
+                try:
+                    st = self.path_stats(source_path)
+                except OSError:
+                    pass
+                else:
+                    source_mtime = int(st['mtime'])
+            if sealed or st is not None:
                 try:
                     data = self.get_data(bytecode_path)
                 except OSError:
@@ -1126,7 +1171,8 @@ class SourceLoader(_LoaderBasics):
                         hash_based = flags & 0b1 != 0
                         if hash_based:
                             check_source = flags & 0b10 != 0
-                            if (_imp.check_hash_based_pycs != 'never' and
+                            if (not sealed and
+                                _imp.check_hash_based_pycs != 'never' and
                                 (check_source or
                                  _imp.check_hash_based_pycs == 'always')):
                                 source_bytes = self.get_data(source_path)
@@ -1137,6 +1183,13 @@ class SourceLoader(_LoaderBasics):
                                 _validate_hash_pyc(data, source_hash, fullname,
                                                    exc_details)
                         else:
+                            if st is None:
+                                try:
+                                    st = self.path_stats(source_path)
+                                except OSError:
+                                    raise ImportError('cannot stat source',
+                                                      **exc_details)
+                                source_mtime = int(st['mtime'])
                             _validate_timestamp_pyc(
                                 data,
                                 source_mtime,
@@ -1156,20 +1209,27 @@ class SourceLoader(_LoaderBasics):
             source_bytes = self.get_data(source_path)
         code_object = self.source_to_code(source_bytes, source_path)
         _bootstrap._verbose_message('code object from {}', source_path)
-        if (not sys.dont_write_bytecode and bytecode_path is not None and
-                source_mtime is not None):
-            if hash_based:
-                if source_hash is None:
-                    source_hash = _imp.source_hash(_RAW_MAGIC_NUMBER,
-                                                   source_bytes)
-                data = _code_to_hash_pyc(code_object, source_hash, check_source)
-            else:
-                data = _code_to_timestamp_pyc(code_object, source_mtime,
-                                              len(source_bytes))
-            try:
-                self._cache_bytecode(source_path, bytecode_path, data)
-            except NotImplementedError:
-                pass
+        if (not sys.dont_write_bytecode and bytecode_path is not None):
+            if source_mtime is None and sealed:
+                try:
+                    st = self.path_stats(source_path)
+                except OSError:
+                    pass
+                else:
+                    source_mtime = int(st['mtime'])
+            if source_mtime is not None:
+                if hash_based:
+                    if source_hash is None:
+                        source_hash = _imp.source_hash(_RAW_MAGIC_NUMBER,
+                                                       source_bytes)
+                    data = _code_to_hash_pyc(code_object, source_hash, check_source)
+                else:
+                    data = _code_to_timestamp_pyc(code_object, source_mtime,
+                                                  len(source_bytes))
+                try:
+                    self._cache_bytecode(source_path, bytecode_path, data)
+                except NotImplementedError:
+                    pass
         return code_object
 
 
