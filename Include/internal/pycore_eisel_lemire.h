@@ -874,6 +874,9 @@ _py_el_strtod_ascii(const char *s00, char **endptr, double *out)
             while (*s == '0') {
                 has_digit = true;
                 exp10--;
+                if (exp10 < -1000000LL) {
+                    return false;
+                }
                 s++;
             }
         }
@@ -909,9 +912,10 @@ _py_el_strtod_ascii(const char *s00, char **endptr, double *out)
         const char *edig_start = s;
         int64_t eval = 0;
         while ((unsigned int)(*s - '0') <= 9U) {
-            if (eval < 1000000LL) {
-                eval = eval * 10LL + (*s - '0');
+            if (eval >= 1000000LL) {
+                return false;
             }
+            eval = eval * 10LL + (*s - '0');
             s++;
         }
         if (s == edig_start) {

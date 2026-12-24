@@ -1519,6 +1519,12 @@ class HexFloatTestCase(FloatsAreIdenticalMixin, unittest.TestCase):
         self.assertEqual(f, 1.5)
         self.assertEqual(getattr(f, 'foo', 'none'), 'bar')
 
+    def test_extreme_exponent_saturation(self):
+        s = "0." + "0" * 999_999 + "1e10000000"
+        self.assertEqual(float(s), INF)
+        self.assertEqual(float("-" + s), -INF)
+        self.assertEqual(float("0." + "0" * 999_999 + "1e-10000000"), 0.0)
+
 
 if __name__ == '__main__':
     unittest.main()

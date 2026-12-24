@@ -768,7 +768,10 @@ STRINGLIB(count_char)(const STRINGLIB_CHAR *s, Py_ssize_t n,
             int mask = _mm_movemask_epi8(
                 _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(u + i)), vch));
 #  ifdef _MSC_VER
-            count += __popcnt((unsigned int)mask);
+            unsigned int u = (unsigned int)mask;
+            u = u - ((u >> 1) & 0x5555U);
+            u = (u & 0x3333U) + ((u >> 2) & 0x3333U);
+            count += (Py_ssize_t)((((u + (u >> 4)) & 0x0F0FU) * 0x0101U) >> 8);
 #  else
             count += __builtin_popcount((unsigned int)mask);
 #  endif
@@ -835,7 +838,7 @@ STRINGLIB(simd_find_u8)(const STRINGLIB_CHAR *s, Py_ssize_t n,
             i = matched_pos + m;
             continue;
         }
-        if (false_pos > 64 && w - i > 2000) {
+        if (false_pos > 64 && w - i > 256) {
             if (mode == FAST_SEARCH) {
                 Py_ssize_t res = STRINGLIB(_two_way_find)(s + i + 16, n - (i + 16), p, m);
                 return res == -1 ? -1 : res + i + 16;
@@ -887,7 +890,7 @@ STRINGLIB(simd_find_u8)(const STRINGLIB_CHAR *s, Py_ssize_t n,
             i = matched_pos + m;
             continue;
         }
-        if (false_pos > 64 && w - i > 2000) {
+        if (false_pos > 64 && w - i > 256) {
             if (mode == FAST_SEARCH) {
                 Py_ssize_t res = STRINGLIB(_two_way_find)(s + i + 16, n - (i + 16), p, m);
                 return res == -1 ? -1 : res + i + 16;
@@ -946,7 +949,7 @@ FASTSEARCH(const STRINGLIB_CHAR* s, Py_ssize_t n,
 
     if (mode != FAST_RSEARCH) {
 #if STRINGLIB_SIZEOF_CHAR == 1 && (defined(STRINGLIB_SIMD_NEON) || defined(STRINGLIB_SIMD_SSE2))
-        if (n - m >= 32) {
+        if (m <= 64 && n - m >= 32) {
             return STRINGLIB(simd_find_u8)(s, n, p, m, maxcount, mode);
         }
 #endif

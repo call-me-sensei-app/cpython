@@ -49,7 +49,7 @@ static const char copyright[] =
 
 #include <ctype.h>                   // tolower(), toupper(), isalnum()
 
-#if (defined(__ARM_NEON) || defined(__aarch64__)) && PY_LITTLE_ENDIAN && (defined(__GNUC__) || defined(__clang__))
+#if defined(__aarch64__) && defined(__ARM_NEON) && PY_LITTLE_ENDIAN && (defined(__GNUC__) || defined(__clang__))
 #  include <arm_neon.h>
 #  define SRE_SIMD_NEON 1
 #elif defined(__SSE2__) || (defined(_MSC_VER) && defined(_M_X64))
@@ -596,6 +596,7 @@ state_init(SRE_STATE* state, PatternObject* pattern, PyObject* string,
     state->match_all = 0;
     state->must_advance = 0;
     state->debug = ((pattern->flags & SRE_FLAG_DEBUG) != 0);
+    state->pf1_is_locale = ((pattern->flags & SRE_FLAG_LOCALE) != 0);
 
     state->beginning = ptr;
 

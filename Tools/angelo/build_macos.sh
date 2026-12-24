@@ -88,7 +88,10 @@ export MACOSX_DEPLOYMENT_TARGET="$MACOSX_TARGET"
 ARCH="$(uname -m)"
 
 # Prefer Angelo Clang 24 when installed (and capable of PGO if requested).
+# Put Angelo bin first on PATH and pass portable CC=clang/CXX=clang++ so
+# _sysconfigdata does not embed machine-specific absolute compiler paths.
 USE_ANGELO_LLVM="0"
+ANGELO_LLVM_BIN=""
 if [[ "$COMPILER" == "auto" ]]; then
     for cand_root in "${COMPILER_TOOLCHAIN_LLVM_DIR:-}" "$HOME/.compiler-toolchain/llvm"; do
         if [[ -n "$cand_root" && -x "$cand_root/bin/clang" && -x "$cand_root/bin/ld64.lld" ]]; then
@@ -101,40 +104,50 @@ if [[ "$COMPILER" == "auto" ]]; then
                 rm -f "$WORK_DIR/.pgo_probe"
             fi
             if [[ "$pgo_ok" == "1" ]]; then
-                export CC="$cand_root/bin/clang"
-                export CXX="$cand_root/bin/clang++"
-                USE_ANGELO_LLVM="1"
                 ANGELO_LLVM_BIN="$cand_root/bin"
+                export PATH="$ANGELO_LLVM_BIN:$PATH"
+                export CC=clang
+                export CXX=clang++
+                USE_ANGELO_LLVM="1"
                 break
             fi
         fi
     done
     if [[ "$USE_ANGELO_LLVM" == "0" ]]; then
-        export CC=clang
-        export CXX=clang++
+        # Explicit /usr/bin/clang avoids re-selecting Angelo clang if env.sh added it to PATH.
+        export CC=/usr/bin/clang
+        export CXX=/usr/bin/clang++
     fi
 else
-    export CC="$COMPILER"
-    export CXX="${COMPILER%clang}clang++"
-    if [[ "$CC" == */clang && -x "$(dirname "$CC")/ld64.lld" ]]; then
+    if [[ "$COMPILER" == */clang && -x "$(dirname "$COMPILER")/ld64.lld" ]]; then
+        ANGELO_LLVM_BIN="$(dirname "$COMPILER")"
+        export PATH="$ANGELO_LLVM_BIN:$PATH"
+        export CC=clang
+        export CXX=clang++
         USE_ANGELO_LLVM="1"
-        ANGELO_LLVM_BIN="$(dirname "$CC")"
+    else
+        export CC="$COMPILER"
+        export CXX="${COMPILER%clang}clang++"
     fi
 fi
 
-echo "Using C compiler: $CC ($("$CC" --version | head -n 1))"
+echo "Using C compiler: $(command -v "$CC") ($("$CC" --version | head -n 1))"
 
+# Keep build-only flags in *_NODIST so installed _sysconfigdata stays portable
+# for third-party C-extension builds (pip install) on machines without lld.
+NODIST_CFLAGS=""
+NODIST_LDFLAGS=""
 if [[ "$USE_ANGELO_LLVM" == "1" ]]; then
-    export AR="$ANGELO_LLVM_BIN/llvm-ar"
-    export RANLIB="$ANGELO_LLVM_BIN/llvm-ranlib"
-    export LLVM_AR="$ANGELO_LLVM_BIN/llvm-ar"
-    export LLVM_PROFDATA="$ANGELO_LLVM_BIN/llvm-profdata"
-    export CFLAGS="${CFLAGS:-} -isysroot $SDKROOT"
-    export LDFLAGS="${LDFLAGS:-} -isysroot $SDKROOT -fuse-ld=lld"
+    export AR="llvm-ar"
+    export RANLIB="llvm-ranlib"
+    export LLVM_AR="llvm-ar"
+    export LLVM_PROFDATA="llvm-profdata"
+    NODIST_CFLAGS="-isysroot $SDKROOT"
+    NODIST_LDFLAGS="-isysroot $SDKROOT -fuse-ld=lld"
 fi
 
 if [[ "$ENABLE_LTO" == "thin" ]]; then
-    export LDFLAGS="${LDFLAGS:-} -Wl,-mllvm,-enable-ext-tsp-block-placement=1"
+    NODIST_LDFLAGS="${NODIST_LDFLAGS:+$NODIST_LDFLAGS }-Wl,-mllvm,-enable-ext-tsp-block-placement=1"
 fi
 
 download_verified() {
@@ -211,7 +224,11 @@ if [[ "$ENABLE_LIBDEFLATE" == "1" ]]; then
         fi
     fi
     ZLIB_ENV_CFLAGS="${ZLIB_ENV_CFLAGS:+$ZLIB_ENV_CFLAGS }-DHAVE_LIBDEFLATE=1 -I${LIBDEFLATE_DIR}/include"
-    ZLIB_ENV_LIBS="${ZLIB_ENV_LIBS:+$ZLIB_ENV_LIBS }${LIBDEFLATE_DIR}/lib/libdeflate.a"
+    if [[ "$ENABLE_ZLIBNG" == "0" ]]; then
+        ZLIB_ENV_LIBS="${LIBDEFLATE_DIR}/lib/libdeflate.a -lz"
+    else
+        ZLIB_ENV_LIBS="${ZLIB_ENV_LIBS:+$ZLIB_ENV_LIBS }${LIBDEFLATE_DIR}/lib/libdeflate.a"
+    fi
 fi
 
 # 2. Build static OpenSSL 3.5.6 with hardware ASM (ARMv8 / x86_64) unless provided.
@@ -276,7 +293,9 @@ if [[ -n "$ZLIB_ENV_CFLAGS" ]]; then
 fi
 
 cd "$WORK_DIR/build-python"
-"$SRC_DIR/configure" "${CFG_ARGS[@]}"
+CFLAGS_NODIST="${CFLAGS_NODIST:+$CFLAGS_NODIST }${NODIST_CFLAGS}" \
+LDFLAGS_NODIST="${LDFLAGS_NODIST:+$LDFLAGS_NODIST }${NODIST_LDFLAGS}" \
+    "$SRC_DIR/configure" "${CFG_ARGS[@]}"
 
 MAKE_ARGS=()
 if [[ "$ENABLE_PGO" == "1" ]]; then

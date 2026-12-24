@@ -439,8 +439,8 @@ do { \
         } \
         else { \
             (result) = (fallback_fn)((PyLongObject *)(left), (PyLongObject *)(right)); \
-            _Py_DECREF_NO_DEALLOC((left)); \
-            _Py_DECREF_NO_DEALLOC((right)); \
+            _Py_DECREF_SPECIALIZED((right), (destructor)PyObject_Free); \
+            _Py_DECREF_SPECIALIZED((left), (destructor)PyObject_Free); \
         } \
     } while (0)
 #else

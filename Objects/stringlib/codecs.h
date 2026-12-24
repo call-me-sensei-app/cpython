@@ -37,9 +37,20 @@ STRINGLIB(utf8_decode)(const char **inptr, const char *end,
             if (end - s >= 16) {
                 const char *_s = s;
                 STRINGLIB_CHAR *_p = p;
-                while (_s + 16 <= end) {
+                while (end - _s >= 16) {
                     uint8x16_t v = vld1q_u8((const uint8_t *)_s);
                     if (vmaxvq_u8(v) >= 0x80) {
+                        /* Advance directly to the first non-ASCII byte so we
+                           never re-probe the same non-ASCII byte in a loop. */
+                        uint8x16_t non_ascii = vcgeq_u8(v, vdupq_n_u8(0x80));
+                        uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(non_ascii), 4);
+                        uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
+                        int k = __builtin_ctzll(mask) >> 2;
+                        for (int j = 0; j < k; j++) {
+                            _p[j] = (STRINGLIB_CHAR)(unsigned char)_s[j];
+                        }
+                        _s += k;
+                        _p += k;
                         break;
                     }
 #if STRINGLIB_SIZEOF_CHAR == 1
@@ -73,9 +84,22 @@ STRINGLIB(utf8_decode)(const char **inptr, const char *end,
 #if STRINGLIB_SIZEOF_CHAR != 1
                 const __m128i zero = _mm_setzero_si128();
 #endif
-                while (_s + 16 <= end) {
+                while (end - _s >= 16) {
                     __m128i v = _mm_loadu_si128((const __m128i *)_s);
-                    if (_mm_movemask_epi8(v) != 0) {
+                    int mask = _mm_movemask_epi8(v);
+                    if (mask != 0) {
+#  ifdef _MSC_VER
+                        unsigned long idx;
+                        _BitScanForward(&idx, (unsigned long)mask);
+                        int k = (int)idx;
+#  else
+                        int k = __builtin_ctz((unsigned int)mask);
+#  endif
+                        for (int j = 0; j < k; j++) {
+                            _p[j] = (STRINGLIB_CHAR)(unsigned char)_s[j];
+                        }
+                        _s += k;
+                        _p += k;
                         break;
                     }
 #if STRINGLIB_SIZEOF_CHAR == 1
@@ -101,7 +125,7 @@ STRINGLIB(utf8_decode)(const char **inptr, const char *end,
                 ch = (unsigned char)*s;
             }
 #endif
-            if (_Py_IS_ALIGNED(s, ALIGNOF_SIZE_T)) {
+            if (ch < 0x80 && _Py_IS_ALIGNED(s, ALIGNOF_SIZE_T)) {
                 /* Help register allocation */
                 const char *_s = s;
                 STRINGLIB_CHAR *_p = p;

@@ -1700,6 +1700,9 @@ _match_number_unicode(PyScannerObject *s, PyObject *pystr, Py_ssize_t start, Py_
                         sig_digits = 1;
                     }
                     exp10--;
+                    if (exp10 < -1000000LL) {
+                        too_many_sig = true;
+                    }
                 }
                 else if (sig_digits < 19) {
                     sig = sig * 10ULL + d;
@@ -1726,6 +1729,9 @@ _match_number_unicode(PyScannerObject *s, PyObject *pystr, Py_ssize_t start, Py_
             while (idx <= end_idx && (unsigned int)(data[idx] - '0') <= 9U) {
                 if (eval < 1000000LL) {
                     eval = eval * 10LL + (data[idx] - '0');
+                }
+                else {
+                    too_many_sig = true;
                 }
                 idx++;
             }
@@ -2638,7 +2644,7 @@ encoder_listencode_dict(PyEncoderObject *s, _PyUnicodeWriter *writer,
                 }
             }
             if (fm->depth < JSON_FAST_MARKERS_CAP) {
-                fm->stack[fm->depth++] = dct;
+                fm->stack[fm->depth++] = Py_NewRef(dct);
                 used_fast_marker = true;
             }
             else if (json_markers_sync(s, fm) < 0) {
@@ -2720,10 +2726,13 @@ encoder_listencode_dict(PyEncoderObject *s, _PyUnicodeWriter *writer,
         used_fast_marker = false;
         if (fm->synced) {
             ident = PyLong_FromVoidPtr(dct);
-            if (ident == NULL || PyDict_DelItem(s->markers, ident))
+            if (ident == NULL || PyDict_DelItem(s->markers, ident)) {
+                Py_DECREF(dct);
                 goto bail;
+            }
             Py_CLEAR(ident);
         }
+        Py_DECREF(dct);
     }
     else if (ident != NULL) {
         if (PyDict_DelItem(s->markers, ident))
@@ -2748,6 +2757,7 @@ encoder_listencode_dict(PyEncoderObject *s, _PyUnicodeWriter *writer,
 bail:
     if (used_fast_marker) {
         fm->depth--;
+        Py_DECREF(dct);
     }
     Py_XDECREF(items);
     Py_XDECREF(ident);
@@ -2805,7 +2815,7 @@ encoder_listencode_list(PyEncoderObject *s, _PyUnicodeWriter *writer,
                 }
             }
             if (fm->depth < JSON_FAST_MARKERS_CAP) {
-                fm->stack[fm->depth++] = seq;
+                fm->stack[fm->depth++] = Py_NewRef(seq);
                 used_fast_marker = true;
             }
             else if (json_markers_sync(s, fm) < 0) {
@@ -2888,10 +2898,13 @@ encoder_listencode_list(PyEncoderObject *s, _PyUnicodeWriter *writer,
         used_fast_marker = false;
         if (fm->synced) {
             ident = PyLong_FromVoidPtr(seq);
-            if (ident == NULL || PyDict_DelItem(s->markers, ident))
+            if (ident == NULL || PyDict_DelItem(s->markers, ident)) {
+                Py_DECREF(seq);
                 goto bail;
+            }
             Py_CLEAR(ident);
         }
+        Py_DECREF(seq);
     }
     else if (ident != NULL) {
         if (PyDict_DelItem(s->markers, ident))
@@ -2915,6 +2928,7 @@ encoder_listencode_list(PyEncoderObject *s, _PyUnicodeWriter *writer,
 bail:
     if (used_fast_marker) {
         fm->depth--;
+        Py_DECREF(seq);
     }
     Py_XDECREF(ident);
     Py_DECREF(s_fast);

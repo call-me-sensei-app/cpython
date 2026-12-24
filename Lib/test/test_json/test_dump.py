@@ -65,6 +65,29 @@ class TestDump:
         d[1337] = "true.dat"
         self.assertEqual(self.dumps(d, sort_keys=True), '{"1337": "true.dat"}')
 
+    def test_encode_sort_keys_drops_dict_ref(self):
+        class K(str):
+            def __lt__(self, other):
+                holder.clear()
+                return str.__lt__(self, other)
+
+        holder = [{K("b"): 0, K("a"): object()}]
+        self.assertEqual(
+            self.dumps(holder, sort_keys=True, default=lambda o: None),
+            '[{"a": null, "b": 0}]',
+        )
+
+    def test_circular_reference_deep_boundaries(self):
+        for depth in (31, 32, 33):
+            root = cur = {}
+            for _ in range(depth):
+                nxt = {}
+                cur["a"] = nxt
+                cur = nxt
+            cur["a"] = root
+            with self.assertRaisesRegex(ValueError, "Circular reference"):
+                self.dumps(root)
+
 
 class TestPyDump(TestDump, PyTest): pass
 

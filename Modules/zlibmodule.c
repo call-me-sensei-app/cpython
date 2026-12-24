@@ -378,6 +378,11 @@ zlib_compress_impl(PyObject *module, Py_buffer *data, int level, int wbits)
             if (bound <= (size_t)PY_SSIZE_T_MAX) {
                 PyObject *ret = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)bound);
                 if (ret == NULL) {
+                    if (bound > (size_t)ibuflen + 65536ULL) {
+                        PyErr_Clear();
+                        libdeflate_free_compressor(comp);
+                        goto zlib_compress_fallback;
+                    }
                     libdeflate_free_compressor(comp);
                     return NULL;
                 }
@@ -422,6 +427,7 @@ zlib_compress_impl(PyObject *module, Py_buffer *data, int level, int wbits)
             }
         }
     }
+zlib_compress_fallback:
 #endif
 
     if (OutputBuffer_InitAndGrow(&buffer, -1, &zst.next_out, &zst.avail_out) < 0) {
@@ -533,7 +539,8 @@ zlib_decompress_impl(PyObject *module, Py_buffer *data, int wbits,
 #ifdef HAVE_LIBDEFLATE
     ibuf = data->buf;
     ibuflen = data->len;
-    if (ibuflen > 0 && (uint64_t)ibuflen <= (1ULL << 28) &&
+    if (ibuflen > 0 && ibuflen <= 16 * 1024 * 1024 &&
+        bufsize <= 64 * 1024 * 1024 &&
         (wbits == MAX_WBITS || wbits == 0 || wbits == -MAX_WBITS ||
          wbits == MAX_WBITS + 16 || wbits == MAX_WBITS + 32))
     {
@@ -561,7 +568,7 @@ zlib_decompress_impl(PyObject *module, Py_buffer *data, int wbits,
             decomp = libdeflate_alloc_decompressor();
         }
         if (decomp != NULL) {
-            const size_t ld_max_cap = 64ULL * 1024ULL * 1024ULL;
+            const size_t ld_max_cap = 32ULL * 1024ULL * 1024ULL;
             size_t cap = (size_t)bufsize;
             if (ld_kind == 3 && ibuflen >= 18) {
                 uint32_t isize =
@@ -592,7 +599,7 @@ zlib_decompress_impl(PyObject *module, Py_buffer *data, int wbits,
             enum libdeflate_result lres = LIBDEFLATE_BAD_DATA;
             size_t actual_out = 0;
 
-            for (int attempt = 0; attempt < 4; attempt++) {
+            for (int attempt = 0; attempt < 3; attempt++) {
                 ret = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)cap);
                 if (ret == NULL) {
                     PyErr_Clear();

@@ -112,11 +112,17 @@ typedef struct {
     unsigned char pf1_kind;
     unsigned char pf1_byte0;
     unsigned char pf1_needs_wb;
+    unsigned char pf1_is_locale;
     unsigned char pf1_bmp[32];
     unsigned char pf1_lo0[16];
     unsigned char pf1_hi0[16];
     unsigned char pf1_lo1[16];
     unsigned char pf1_hi1[16];
+    /* Cached 1-byte CHARSET first-char bitmap (avoids 256-entry rebuild per match) */
+    const SRE_CODE *cs_bmp_code;
+    int cs_bmp_count;
+    unsigned char cs_bmp_single;
+    unsigned char cs_bmp[32];
 #ifdef Py_DEBUG
     int fail_after_count;
     PyObject *fail_after_exc;

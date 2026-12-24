@@ -1710,7 +1710,7 @@ sre_simd_find_first_last_u8(const unsigned char *p, const unsigned char *end,
 #if defined(SRE_SIMD_NEON)
     const uint8x16_t vc0 = vdupq_n_u8(c0);
     const uint8x16_t vc1 = vdupq_n_u8(c1);
-    while (p + 16 <= limit) {
+    while ((size_t)(limit - p) >= 16) {
         uint8x16_t v0 = vld1q_u8(p);
         uint8x16_t v1 = vld1q_u8(p + off1);
         uint8x16_t hit = vandq_u8(vceqq_u8(v0, vc0), vceqq_u8(v1, vc1));
@@ -1724,7 +1724,7 @@ sre_simd_find_first_last_u8(const unsigned char *p, const unsigned char *end,
 #elif defined(SRE_SIMD_SSE2)
     const __m128i vc0 = _mm_set1_epi8((char)c0);
     const __m128i vc1 = _mm_set1_epi8((char)c1);
-    while (p + 16 <= limit) {
+    while ((size_t)(limit - p) >= 16) {
         __m128i v0 = _mm_loadu_si128((const __m128i *)p);
         __m128i v1 = _mm_loadu_si128((const __m128i *)(p + off1));
         __m128i hit = _mm_and_si128(_mm_cmpeq_epi8(v0, vc0), _mm_cmpeq_epi8(v1, vc1));
@@ -1767,7 +1767,7 @@ sre_simd_find_bitmap_u8(const unsigned char *p, const unsigned char *limit,
     tbl.val[1] = vld1q_u8(bmp + 16);
     const uint8x16_t v_bit_lut = vld1q_u8(bit_lut_arr);
     const uint8x16_t v_7 = vdupq_n_u8(7);
-    while (p + 32 <= limit) {
+    while ((size_t)(limit - p) >= 32) {
         uint8x16_t v0 = vld1q_u8(p);
         uint8x16_t v1 = vld1q_u8(p + 16);
         uint8x16_t h0 = vtstq_u8(vqtbl2q_u8(tbl, vshrq_n_u8(v0, 3)),
@@ -1786,7 +1786,7 @@ sre_simd_find_bitmap_u8(const unsigned char *p, const unsigned char *limit,
         }
         p += 32;
     }
-    while (p + 16 <= limit) {
+    while ((size_t)(limit - p) >= 16) {
         uint8x16_t v = vld1q_u8(p);
         uint8x16_t hit = vtstq_u8(vqtbl2q_u8(tbl, vshrq_n_u8(v, 3)),
                                   vqtbl1q_u8(v_bit_lut, vandq_u8(v, v_7)));
@@ -1821,9 +1821,9 @@ sre_simd_find_teddy2_u8(const unsigned char *p, const unsigned char *limit,
     const uint8x16_t v_lo1 = vld1q_u8(lo1);
     const uint8x16_t v_hi1 = vld1q_u8(hi1);
     const uint8x16_t v_0f = vdupq_n_u8(0x0f);
-    if (p + 32 <= real_end && p + 16 <= limit) {
+    if ((size_t)(real_end - p) >= 32 && (size_t)(limit - p) >= 16) {
         uint8x16_t cur = vld1q_u8(p);
-        while (p + 32 <= real_end && p + 16 <= limit) {
+        while ((size_t)(real_end - p) >= 32 && (size_t)(limit - p) >= 16) {
             uint8x16_t nxt = vld1q_u8(p + 16);
             uint8x16_t v1 = vextq_u8(cur, nxt, 1);
             uint8x16_t m0 = vandq_u8(vqtbl1q_u8(v_lo0, vandq_u8(cur, v_0f)),
@@ -1841,7 +1841,7 @@ sre_simd_find_teddy2_u8(const unsigned char *p, const unsigned char *limit,
             p += 16;
         }
     }
-    while (p + 16 <= limit && p + 17 <= real_end) {
+    while ((size_t)(limit - p) >= 16 && (size_t)(real_end - p) >= 17) {
         uint8x16_t v0 = vld1q_u8(p);
         uint8x16_t v1 = vld1q_u8(p + 1);
         uint8x16_t m0 = vandq_u8(vqtbl1q_u8(v_lo0, vandq_u8(v0, v_0f)),
@@ -1864,7 +1864,7 @@ sre_simd_find_teddy2_u8(const unsigned char *p, const unsigned char *limit,
     const __m128i v_hi1 = _mm_loadu_si128((const __m128i *)hi1);
     const __m128i v_0f = _mm_set1_epi8(0x0f);
     const __m128i v_zero = _mm_setzero_si128();
-    while (p + 16 <= limit && p + 17 <= real_end) {
+    while ((size_t)(limit - p) >= 16 && (size_t)(real_end - p) >= 17) {
         __m128i v0 = _mm_loadu_si128((const __m128i *)p);
         __m128i v1 = _mm_loadu_si128((const __m128i *)(p + 1));
         __m128i m0 = _mm_and_si128(
@@ -1966,7 +1966,7 @@ static int
 sre_build_prefilter_1byte(SRE_STATE *state, const SRE_CODE *pattern,
                           Py_ssize_t min_len)
 {
-    if (min_len < 1) {
+    if (min_len < 1 || state->pf1_is_locale) {
         state->pf1_kind = SRE_PF_NONE;
         state->pf1_state = -1;
         return 0;
@@ -2365,7 +2365,15 @@ SRE(search)(SRE_STATE* state, SRE_CODE* pattern)
             }
             else
 #endif
-            if (end - ptr >= 64) {
+            if (!state->pf1_is_locale && state->cs_bmp_code == charset) {
+                count = state->cs_bmp_count;
+                single = state->cs_bmp_single;
+                if (count == 0) {
+                    return 0;
+                }
+                bmp_ptr = state->cs_bmp;
+            }
+            else if (end - ptr >= 64) {
                 memset(bmp_buf, 0, sizeof(bmp_buf));
                 count = 0;
                 for (SRE_CODE ch = 0; ch < 256; ch++) {
@@ -2374,6 +2382,12 @@ SRE(search)(SRE_STATE* state, SRE_CODE* pattern)
                         single = (unsigned char)ch;
                         count++;
                     }
+                }
+                if (!state->pf1_is_locale) {
+                    memcpy(state->cs_bmp, bmp_buf, sizeof(bmp_buf));
+                    state->cs_bmp_count = count;
+                    state->cs_bmp_single = single;
+                    state->cs_bmp_code = charset;
                 }
                 if (count == 0) {
                     return 0;

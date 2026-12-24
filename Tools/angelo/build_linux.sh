@@ -85,19 +85,36 @@ WORK_DIR="${WORK_DIR:-${PREFIX}.build}"
 mkdir -p "$WORK_DIR/downloads" "$WORK_DIR/build-python"
 
 USE_ANGELO_LLVM="0"
+USE_LLD="0"
+ANGELO_LLVM_BIN=""
 if [[ "$COMPILER" == "auto" ]]; then
     for cand_root in "${COMPILER_TOOLCHAIN_LLVM_DIR:-}" "$HOME/.compiler-toolchain/llvm"; do
         if [[ -n "$cand_root" && -x "$cand_root/bin/clang" ]]; then
-            export CC="$cand_root/bin/clang"
-            export CXX="$cand_root/bin/clang++"
-            USE_ANGELO_LLVM="1"
-            ANGELO_LLVM_BIN="$cand_root/bin"
-            break
+            pgo_ok="1"
+            if [[ "$ENABLE_PGO" == "1" ]]; then
+                probe_ld=()
+                [[ -x "$cand_root/bin/ld.lld" ]] && probe_ld=(-fuse-ld=lld)
+                if ! echo 'int main(void){return 0;}' \
+                    | "$cand_root/bin/clang" -fprofile-instr-generate "${probe_ld[@]}" -x c - -o "$WORK_DIR/.pgo_probe" 2>/dev/null; then
+                    pgo_ok="0"
+                fi
+                rm -f "$WORK_DIR/.pgo_probe"
+            fi
+            if [[ "$pgo_ok" == "1" ]]; then
+                ANGELO_LLVM_BIN="$cand_root/bin"
+                export PATH="$ANGELO_LLVM_BIN:$PATH"
+                export CC=clang
+                export CXX=clang++
+                USE_ANGELO_LLVM="1"
+                break
+            fi
         fi
     done
     if [[ "$USE_ANGELO_LLVM" == "0" ]]; then
-        if command -v clang >/dev/null 2>&1 && echo '__attribute__((preserve_none)) int g(int x) { __attribute__((musttail)) return g(x); }' \
-            | clang -x c -c - -o /dev/null 2>/dev/null; then
+        sys_clang="$(command -v clang || true)"
+        if [[ -n "$sys_clang" && "$sys_clang" != *"/.compiler-toolchain/llvm/"* ]] && \
+            echo '__attribute__((preserve_none)) int g(int x) { __attribute__((musttail)) return g(x); }' \
+            | "$sys_clang" -x c -c - -o /dev/null 2>/dev/null; then
             export CC=clang
             export CXX=clang++
         else
@@ -112,22 +129,38 @@ elif [[ "$COMPILER" == "gcc" ]]; then
     export CC=gcc
     export CXX=g++
 else
-    export CC="$COMPILER"
-    export CXX="${COMPILER%clang}clang++"
-    if [[ "$CC" == */clang && -x "$(dirname "$CC")/ld.lld" ]]; then
+    if [[ "$COMPILER" == */clang && -x "$(dirname "$COMPILER")/ld.lld" ]]; then
+        ANGELO_LLVM_BIN="$(dirname "$COMPILER")"
+        export PATH="$ANGELO_LLVM_BIN:$PATH"
+        export CC=clang
+        export CXX=clang++
         USE_ANGELO_LLVM="1"
-        ANGELO_LLVM_BIN="$(dirname "$CC")"
+    else
+        export CC="$COMPILER"
+        if [[ "$COMPILER" == *clang* ]]; then
+            export CXX="${COMPILER%clang}clang++"
+        elif [[ "$COMPILER" == *gcc* ]]; then
+            export CXX="${COMPILER%gcc}g++"
+        else
+            export CXX="${CXX:-g++}"
+        fi
     fi
 fi
 
+NODIST_CFLAGS="-fno-semantic-interposition"
+NODIST_LDFLAGS=""
 if [[ "$USE_ANGELO_LLVM" == "1" ]]; then
-    [[ -x "$ANGELO_LLVM_BIN/llvm-ar" ]] && export AR="$ANGELO_LLVM_BIN/llvm-ar" LLVM_AR="$ANGELO_LLVM_BIN/llvm-ar"
-    [[ -x "$ANGELO_LLVM_BIN/llvm-ranlib" ]] && export RANLIB="$ANGELO_LLVM_BIN/llvm-ranlib"
-    [[ -x "$ANGELO_LLVM_BIN/llvm-profdata" ]] && export LLVM_PROFDATA="$ANGELO_LLVM_BIN/llvm-profdata"
-    [[ -x "$ANGELO_LLVM_BIN/ld.lld" ]] && export LDFLAGS="${LDFLAGS:-} -fuse-ld=lld"
+    [[ -x "$ANGELO_LLVM_BIN/llvm-ar" ]] && export AR="llvm-ar" LLVM_AR="llvm-ar"
+    [[ -x "$ANGELO_LLVM_BIN/llvm-ranlib" ]] && export RANLIB="llvm-ranlib"
+    [[ -x "$ANGELO_LLVM_BIN/llvm-profdata" ]] && export LLVM_PROFDATA="llvm-profdata"
+    if [[ -x "$ANGELO_LLVM_BIN/ld.lld" ]]; then
+        NODIST_LDFLAGS="-fuse-ld=lld"
+        USE_LLD="1"
+    fi
+elif [[ "$CC" == *clang* ]] && command -v ld.lld >/dev/null 2>&1; then
+    NODIST_LDFLAGS="-fuse-ld=lld"
+    USE_LLD="1"
 fi
-
-export CFLAGS="${CFLAGS:-} -fno-semantic-interposition"
 
 download_verified() {
     local url="$1" dest="$2" expected="$3"
@@ -201,7 +234,11 @@ if [[ "$ENABLE_LIBDEFLATE" == "1" ]]; then
         fi
     fi
     ZLIB_ENV_CFLAGS="${ZLIB_ENV_CFLAGS:+$ZLIB_ENV_CFLAGS }-DHAVE_LIBDEFLATE=1 -I${LIBDEFLATE_DIR}/include"
-    ZLIB_ENV_LIBS="${ZLIB_ENV_LIBS:+$ZLIB_ENV_LIBS }${LIBDEFLATE_DIR}/lib/libdeflate.a"
+    if [[ "$ENABLE_ZLIBNG" == "0" ]]; then
+        ZLIB_ENV_LIBS="${LIBDEFLATE_DIR}/lib/libdeflate.a -lz"
+    else
+        ZLIB_ENV_LIBS="${ZLIB_ENV_LIBS:+$ZLIB_ENV_LIBS }${LIBDEFLATE_DIR}/lib/libdeflate.a"
+    fi
 fi
 
 if [[ -z "$OPENSSL_DIR" ]]; then
@@ -236,15 +273,17 @@ fi
 if [[ "$ENABLE_LTO" == "auto" ]]; then
     if [[ "$CC" == *clang* ]]; then
         CFG_ARGS+=("--with-lto=thin")
-        export LDFLAGS="${LDFLAGS:-} -Wl,-mllvm,-enable-ext-tsp-block-placement=1"
+        if [[ "$USE_LLD" == "1" ]]; then
+            NODIST_LDFLAGS="${NODIST_LDFLAGS:+$NODIST_LDFLAGS }-Wl,-mllvm,-enable-ext-tsp-block-placement=1"
+        fi
     else
         CFG_ARGS+=("--with-lto")
-        export CFLAGS="${CFLAGS:-} -ffat-lto-objects"
+        NODIST_CFLAGS="${NODIST_CFLAGS:+$NODIST_CFLAGS }-ffat-lto-objects"
     fi
 elif [[ "$ENABLE_LTO" != "no" ]]; then
     CFG_ARGS+=("--with-lto=$ENABLE_LTO")
-    if [[ "$ENABLE_LTO" == "thin" ]]; then
-        export LDFLAGS="${LDFLAGS:-} -Wl,-mllvm,-enable-ext-tsp-block-placement=1"
+    if [[ "$ENABLE_LTO" == "thin" && "$USE_LLD" == "1" ]]; then
+        NODIST_LDFLAGS="${NODIST_LDFLAGS:+$NODIST_LDFLAGS }-Wl,-mllvm,-enable-ext-tsp-block-placement=1"
     fi
 fi
 
@@ -270,7 +309,9 @@ if [[ -n "$ZLIB_ENV_CFLAGS" ]]; then
 fi
 
 cd "$WORK_DIR/build-python"
-"$SRC_DIR/configure" "${CFG_ARGS[@]}"
+CFLAGS_NODIST="${CFLAGS_NODIST:+$CFLAGS_NODIST }${NODIST_CFLAGS}" \
+LDFLAGS_NODIST="${LDFLAGS_NODIST:+$LDFLAGS_NODIST }${NODIST_LDFLAGS}" \
+    "$SRC_DIR/configure" "${CFG_ARGS[@]}"
 
 MAKE_ARGS=()
 if [[ "$ENABLE_PGO" == "1" ]]; then
