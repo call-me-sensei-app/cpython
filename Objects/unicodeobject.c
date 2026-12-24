@@ -43,6 +43,7 @@ OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #include "pycore_bytes_methods.h" // _Py_bytes_lower()
 #include "pycore_bytesobject.h"   // _PyBytes_Repeat()
 #include "pycore_ceval.h"         // _PyEval_GetBuiltin()
+#include "pycore_list.h"          // _PyList_AppendTakeRef()
 #include "pycore_codecs.h"        // _PyCodec_Lookup()
 #include "pycore_critical_section.h" // Py_*_CRITICAL_SECTION_SEQUENCE_FAST
 #include "pycore_format.h"        // F_LJUST
@@ -1040,6 +1041,101 @@ ensure_unicode(PyObject *obj)
 /* Compilation of templated routines */
 
 #define STRINGLIB_GET_EMPTY() unicode_get_empty()
+
+static inline void
+unicode_copy_short_1byte(Py_UCS1 *dst, const Py_UCS1 *src, Py_ssize_t len)
+{
+    assert(len >= 2);
+    if (len <= 16) {
+        if (len >= 8) {
+            memcpy(dst, src, 8);
+            memcpy(dst + len - 8, src + len - 8, 8);
+        }
+        else if (len >= 4) {
+            memcpy(dst, src, 4);
+            memcpy(dst + len - 4, src + len - 4, 4);
+        }
+        else {
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[len - 1] = src[len - 1];
+        }
+    }
+    else {
+        memcpy(dst, src, (size_t)len);
+    }
+}
+
+static inline PyObject *
+unicode_split_new_ascii(const Py_UCS1 *s, Py_ssize_t len)
+{
+    if (len == 0) {
+        return unicode_get_empty();
+    }
+    if (len == 1) {
+        assert(s[0] < 128);
+        return get_latin1_char(s[0]);
+    }
+    if (len > (PY_SSIZE_T_MAX - (Py_ssize_t)sizeof(PyASCIIObject) - 1)) {
+        return PyErr_NoMemory();
+    }
+    PyASCIIObject *ascii = (PyASCIIObject *)PyObject_Malloc(
+        sizeof(PyASCIIObject) + (size_t)len + 1U);
+    if (ascii == NULL) {
+        return PyErr_NoMemory();
+    }
+    _PyObject_Init((PyObject *)ascii, &PyUnicode_Type);
+    ascii->length = len;
+    ascii->hash = -1;
+    memset(&ascii->state, 0, sizeof(ascii->state));
+    ascii->state.kind = PyUnicode_1BYTE_KIND;
+    ascii->state.compact = 1;
+    ascii->state.ascii = 1;
+    Py_UCS1 *dst = (Py_UCS1 *)(ascii + 1);
+    unicode_copy_short_1byte(dst, s, len);
+    dst[len] = 0;
+    assert(_PyUnicode_CheckConsistency((PyObject *)ascii, 1));
+    return (PyObject *)ascii;
+}
+
+static inline PyObject *
+unicode_split_new_ucs1(const Py_UCS1 *s, Py_ssize_t len)
+{
+    if (len == 0) {
+        return unicode_get_empty();
+    }
+    if (len == 1) {
+        return get_latin1_char(s[0]);
+    }
+    if (len <= 16) {
+        unsigned char or_all = 0;
+        for (Py_ssize_t k = 0; k < len; k++) {
+            or_all |= s[k];
+        }
+        if ((or_all & 0x80U) == 0) {
+            return unicode_split_new_ascii(s, len);
+        }
+        PyCompactUnicodeObject *u = (PyCompactUnicodeObject *)PyObject_Malloc(
+            sizeof(PyCompactUnicodeObject) + (size_t)len + 1U);
+        if (u == NULL) {
+            return PyErr_NoMemory();
+        }
+        _PyObject_Init((PyObject *)u, &PyUnicode_Type);
+        u->_base.length = len;
+        u->_base.hash = -1;
+        memset(&u->_base.state, 0, sizeof(u->_base.state));
+        u->_base.state.kind = PyUnicode_1BYTE_KIND;
+        u->_base.state.compact = 1;
+        u->utf8_length = 0;
+        u->utf8 = NULL;
+        Py_UCS1 *dst = (Py_UCS1 *)(u + 1);
+        unicode_copy_short_1byte(dst, s, len);
+        dst[len] = 0;
+        assert(_PyUnicode_CheckConsistency((PyObject *)u, 1));
+        return (PyObject *)u;
+    }
+    return _PyUnicode_FromUCS1(s, len);
+}
 
 #include "stringlib/asciilib.h"
 #include "stringlib/fastsearch.h"

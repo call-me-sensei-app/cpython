@@ -25,6 +25,930 @@
 #  define BLTIN_SIMD_SSE2 1
 #endif
 
+static int
+bltin_is_exact_array_type(PyTypeObject *tp)
+{
+    if (!(tp->tp_flags & Py_TPFLAGS_IMMUTABLETYPE) ||
+        tp->tp_base != &PyBaseObject_Type ||
+        strcmp(tp->tp_name, "array.array") != 0)
+    {
+        return 0;
+    }
+    PyObject *modules = _PyImport_GetModules(_PyInterpreterState_GET());
+    if (modules == NULL) {
+        return 0;
+    }
+    PyObject *arr_mod = NULL;
+    int rc = PyDict_GetItemStringRef(modules, "array", &arr_mod);
+    if (rc <= 0) {
+        return rc;
+    }
+    int is_match = 0;
+    if (PyModule_Check(arr_mod)) {
+        PyObject *arr_dict = PyModule_GetDict(arr_mod);
+        if (arr_dict != NULL) {
+            PyObject *arr_type = NULL;
+            rc = PyDict_GetItemStringRef(arr_dict, "array", &arr_type);
+            if (rc < 0) {
+                Py_DECREF(arr_mod);
+                return -1;
+            }
+            if (rc > 0) {
+                is_match = (arr_type == (PyObject *)tp);
+                Py_DECREF(arr_type);
+            }
+        }
+    }
+    Py_DECREF(arr_mod);
+    return is_match;
+}
+
+static inline int
+bltin_fast_is_true(PyObject *item)
+{
+    if (item == Py_True) {
+        return 1;
+    }
+    if (item == Py_False || item == Py_None) {
+        return 0;
+    }
+    if (PyLong_CheckExact(item)) {
+        return !_PyLong_IsZero((PyLongObject *)item);
+    }
+    if (PyFloat_CheckExact(item)) {
+        return PyFloat_AS_DOUBLE(item) != 0.0;
+    }
+    if (PyUnicode_CheckExact(item)) {
+        return PyUnicode_GET_LENGTH(item) != 0;
+    }
+    if (PyBytes_CheckExact(item)) {
+        return PyBytes_GET_SIZE(item) != 0;
+    }
+    if (PyTuple_CheckExact(item)) {
+        return PyTuple_GET_SIZE(item) != 0;
+    }
+    return -1;
+}
+
+static int
+bltin_bytes_any(const unsigned char *p, Py_ssize_t len)
+{
+    Py_ssize_t i = 0;
+#if defined(BLTIN_SIMD_NEON)
+    while (len - i >= 64) {
+        uint8x16_t v0 = vld1q_u8(p + i);
+        uint8x16_t v1 = vld1q_u8(p + i + 16);
+        uint8x16_t v2 = vld1q_u8(p + i + 32);
+        uint8x16_t v3 = vld1q_u8(p + i + 48);
+        uint8x16_t acc = vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3));
+        if (vmaxvq_u8(acc) != 0) {
+            return 1;
+        }
+        i += 64;
+    }
+    while (len - i >= 16) {
+        if (vmaxvq_u8(vld1q_u8(p + i)) != 0) {
+            return 1;
+        }
+        i += 16;
+    }
+#elif defined(BLTIN_SIMD_SSE2)
+    const __m128i zero = _mm_setzero_si128();
+    while (len - i >= 64) {
+        __m128i v0 = _mm_loadu_si128((const __m128i *)(p + i));
+        __m128i v1 = _mm_loadu_si128((const __m128i *)(p + i + 16));
+        __m128i v2 = _mm_loadu_si128((const __m128i *)(p + i + 32));
+        __m128i v3 = _mm_loadu_si128((const __m128i *)(p + i + 48));
+        __m128i acc = _mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(acc, zero)) != 0xFFFF) {
+            return 1;
+        }
+        i += 64;
+    }
+    while (len - i >= 16) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(p + i));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(v, zero)) != 0xFFFF) {
+            return 1;
+        }
+        i += 16;
+    }
+#endif
+    for (; i < len; i++) {
+        if (p[i] != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int
+bltin_bytes_all(const unsigned char *p, Py_ssize_t len)
+{
+    Py_ssize_t i = 0;
+#if defined(BLTIN_SIMD_NEON)
+    while (len - i >= 64) {
+        uint8x16_t v0 = vld1q_u8(p + i);
+        uint8x16_t v1 = vld1q_u8(p + i + 16);
+        uint8x16_t v2 = vld1q_u8(p + i + 32);
+        uint8x16_t v3 = vld1q_u8(p + i + 48);
+        uint8x16_t m = vminq_u8(vminq_u8(v0, v1), vminq_u8(v2, v3));
+        if (vminvq_u8(m) == 0) {
+            return 0;
+        }
+        i += 64;
+    }
+    while (len - i >= 16) {
+        if (vminvq_u8(vld1q_u8(p + i)) == 0) {
+            return 0;
+        }
+        i += 16;
+    }
+#elif defined(BLTIN_SIMD_SSE2)
+    const __m128i zero = _mm_setzero_si128();
+    while (len - i >= 64) {
+        __m128i e0 = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(p + i)), zero);
+        __m128i e1 = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(p + i + 16)), zero);
+        __m128i e2 = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(p + i + 32)), zero);
+        __m128i e3 = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(p + i + 48)), zero);
+        __m128i anyz = _mm_or_si128(_mm_or_si128(e0, e1), _mm_or_si128(e2, e3));
+        if (_mm_movemask_epi8(anyz) != 0) {
+            return 0;
+        }
+        i += 64;
+    }
+    while (len - i >= 16) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(p + i));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(v, zero)) != 0) {
+            return 0;
+        }
+        i += 16;
+    }
+#endif
+    for (; i < len; i++) {
+        if (p[i] == 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+#if defined(BLTIN_SIMD_SSE2)
+static inline unsigned char
+bltin_sse2_hmin_u8(__m128i v)
+{
+    v = _mm_min_epu8(v, _mm_srli_si128(v, 8));
+    v = _mm_min_epu8(v, _mm_srli_si128(v, 4));
+    v = _mm_min_epu8(v, _mm_srli_si128(v, 2));
+    v = _mm_min_epu8(v, _mm_srli_si128(v, 1));
+    return (unsigned char)(_mm_cvtsi128_si32(v) & 0xFF);
+}
+
+static inline unsigned char
+bltin_sse2_hmax_u8(__m128i v)
+{
+    v = _mm_max_epu8(v, _mm_srli_si128(v, 8));
+    v = _mm_max_epu8(v, _mm_srli_si128(v, 4));
+    v = _mm_max_epu8(v, _mm_srli_si128(v, 2));
+    v = _mm_max_epu8(v, _mm_srli_si128(v, 1));
+    return (unsigned char)(_mm_cvtsi128_si32(v) & 0xFF);
+}
+#endif
+
+static unsigned char
+bltin_bytes_minmax(const unsigned char *p, Py_ssize_t len, int is_min)
+{
+    assert(len > 0);
+    unsigned char best = p[0];
+    Py_ssize_t i = 0;
+#if defined(BLTIN_SIMD_NEON)
+    if (len >= 16) {
+        if (is_min) {
+            uint8x16_t m0 = vdupq_n_u8(255);
+            uint8x16_t m1 = m0, m2 = m0, m3 = m0;
+            while (len - i >= 64) {
+                Py_ssize_t chunks = (len - i) >> 6;
+                if (chunks > 16) {
+                    chunks = 16;
+                }
+                for (Py_ssize_t c = 0; c < chunks; c++) {
+                    m0 = vminq_u8(m0, vld1q_u8(p + i));
+                    m1 = vminq_u8(m1, vld1q_u8(p + i + 16));
+                    m2 = vminq_u8(m2, vld1q_u8(p + i + 32));
+                    m3 = vminq_u8(m3, vld1q_u8(p + i + 48));
+                    i += 64;
+                }
+                uint8x16_t comb = vminq_u8(vminq_u8(m0, m1), vminq_u8(m2, m3));
+                best = vminvq_u8(comb);
+                if (best == 0) {
+                    return 0;
+                }
+            }
+            uint8x16_t acc = vminq_u8(vminq_u8(m0, m1), vminq_u8(m2, m3));
+            while (len - i >= 16) {
+                acc = vminq_u8(acc, vld1q_u8(p + i));
+                i += 16;
+            }
+            best = vminvq_u8(acc);
+        }
+        else {
+            uint8x16_t m0 = vdupq_n_u8(0);
+            uint8x16_t m1 = m0, m2 = m0, m3 = m0;
+            while (len - i >= 64) {
+                Py_ssize_t chunks = (len - i) >> 6;
+                if (chunks > 16) {
+                    chunks = 16;
+                }
+                for (Py_ssize_t c = 0; c < chunks; c++) {
+                    m0 = vmaxq_u8(m0, vld1q_u8(p + i));
+                    m1 = vmaxq_u8(m1, vld1q_u8(p + i + 16));
+                    m2 = vmaxq_u8(m2, vld1q_u8(p + i + 32));
+                    m3 = vmaxq_u8(m3, vld1q_u8(p + i + 48));
+                    i += 64;
+                }
+                uint8x16_t comb = vmaxq_u8(vmaxq_u8(m0, m1), vmaxq_u8(m2, m3));
+                best = vmaxvq_u8(comb);
+                if (best == 255) {
+                    return 255;
+                }
+            }
+            uint8x16_t acc = vmaxq_u8(vmaxq_u8(m0, m1), vmaxq_u8(m2, m3));
+            while (len - i >= 16) {
+                acc = vmaxq_u8(acc, vld1q_u8(p + i));
+                i += 16;
+            }
+            best = vmaxvq_u8(acc);
+        }
+    }
+#elif defined(BLTIN_SIMD_SSE2)
+    if (len >= 16) {
+        if (is_min) {
+            __m128i m0 = _mm_set1_epi8((char)0xFF);
+            __m128i m1 = m0, m2 = m0, m3 = m0;
+            while (len - i >= 64) {
+                Py_ssize_t chunks = (len - i) >> 6;
+                if (chunks > 16) {
+                    chunks = 16;
+                }
+                for (Py_ssize_t c = 0; c < chunks; c++) {
+                    m0 = _mm_min_epu8(m0, _mm_loadu_si128((const __m128i *)(p + i)));
+                    m1 = _mm_min_epu8(m1, _mm_loadu_si128((const __m128i *)(p + i + 16)));
+                    m2 = _mm_min_epu8(m2, _mm_loadu_si128((const __m128i *)(p + i + 32)));
+                    m3 = _mm_min_epu8(m3, _mm_loadu_si128((const __m128i *)(p + i + 48)));
+                    i += 64;
+                }
+                __m128i comb = _mm_min_epu8(_mm_min_epu8(m0, m1), _mm_min_epu8(m2, m3));
+                best = bltin_sse2_hmin_u8(comb);
+                if (best == 0) {
+                    return 0;
+                }
+            }
+            __m128i acc = _mm_min_epu8(_mm_min_epu8(m0, m1), _mm_min_epu8(m2, m3));
+            while (len - i >= 16) {
+                acc = _mm_min_epu8(acc, _mm_loadu_si128((const __m128i *)(p + i)));
+                i += 16;
+            }
+            best = bltin_sse2_hmin_u8(acc);
+        }
+        else {
+            __m128i m0 = _mm_setzero_si128();
+            __m128i m1 = m0, m2 = m0, m3 = m0;
+            while (len - i >= 64) {
+                Py_ssize_t chunks = (len - i) >> 6;
+                if (chunks > 16) {
+                    chunks = 16;
+                }
+                for (Py_ssize_t c = 0; c < chunks; c++) {
+                    m0 = _mm_max_epu8(m0, _mm_loadu_si128((const __m128i *)(p + i)));
+                    m1 = _mm_max_epu8(m1, _mm_loadu_si128((const __m128i *)(p + i + 16)));
+                    m2 = _mm_max_epu8(m2, _mm_loadu_si128((const __m128i *)(p + i + 32)));
+                    m3 = _mm_max_epu8(m3, _mm_loadu_si128((const __m128i *)(p + i + 48)));
+                    i += 64;
+                }
+                __m128i comb = _mm_max_epu8(_mm_max_epu8(m0, m1), _mm_max_epu8(m2, m3));
+                best = bltin_sse2_hmax_u8(comb);
+                if (best == 255) {
+                    return 255;
+                }
+            }
+            __m128i acc = _mm_max_epu8(_mm_max_epu8(m0, m1), _mm_max_epu8(m2, m3));
+            while (len - i >= 16) {
+                acc = _mm_max_epu8(acc, _mm_loadu_si128((const __m128i *)(p + i)));
+                i += 16;
+            }
+            best = bltin_sse2_hmax_u8(acc);
+        }
+    }
+#endif
+    if (is_min) {
+        for (; i < len; i++) {
+            if (p[i] < best) {
+                best = p[i];
+            }
+        }
+    }
+    else {
+        for (; i < len; i++) {
+            if (p[i] > best) {
+                best = p[i];
+            }
+        }
+    }
+    return best;
+}
+
+static double
+bltin_double_minmax(const char *raw, Py_ssize_t n, int is_min)
+{
+    assert(n > 0);
+    double best;
+    memcpy(&best, raw, sizeof(double));
+    if (isnan(best)) {
+        /* IEEE-754: x < NaN and x > NaN are always false, so the first NaN wins. */
+        return best;
+    }
+    Py_ssize_t i = 1;
+    if (((uintptr_t)raw & (_Alignof(double) - 1U)) == 0) {
+        const double *p = (const double *)raw;
+#if defined(BLTIN_SIMD_NEON)
+        if (is_min) {
+            float64x2_t vbest = vdupq_n_f64(best);
+            while (i + 8 <= n) {
+                uint64x2_t c0 = vcltq_f64(vld1q_f64(p + i), vbest);
+                uint64x2_t c1 = vcltq_f64(vld1q_f64(p + i + 2), vbest);
+                uint64x2_t c2 = vcltq_f64(vld1q_f64(p + i + 4), vbest);
+                uint64x2_t c3 = vcltq_f64(vld1q_f64(p + i + 6), vbest);
+                uint64x2_t any = vorrq_u64(vorrq_u64(c0, c1), vorrq_u64(c2, c3));
+                if ((vgetq_lane_u64(any, 0) | vgetq_lane_u64(any, 1)) != 0) {
+                    for (Py_ssize_t k = 0; k < 8; k++) {
+                        double x = p[i + k];
+                        if (x < best) {
+                            best = x;
+                        }
+                    }
+                    vbest = vdupq_n_f64(best);
+                }
+                i += 8;
+            }
+        }
+        else {
+            float64x2_t vbest = vdupq_n_f64(best);
+            while (i + 8 <= n) {
+                uint64x2_t c0 = vcgtq_f64(vld1q_f64(p + i), vbest);
+                uint64x2_t c1 = vcgtq_f64(vld1q_f64(p + i + 2), vbest);
+                uint64x2_t c2 = vcgtq_f64(vld1q_f64(p + i + 4), vbest);
+                uint64x2_t c3 = vcgtq_f64(vld1q_f64(p + i + 6), vbest);
+                uint64x2_t any = vorrq_u64(vorrq_u64(c0, c1), vorrq_u64(c2, c3));
+                if ((vgetq_lane_u64(any, 0) | vgetq_lane_u64(any, 1)) != 0) {
+                    for (Py_ssize_t k = 0; k < 8; k++) {
+                        double x = p[i + k];
+                        if (x > best) {
+                            best = x;
+                        }
+                    }
+                    vbest = vdupq_n_f64(best);
+                }
+                i += 8;
+            }
+        }
+#elif defined(BLTIN_SIMD_SSE2)
+        if (is_min) {
+            __m128d vbest = _mm_set1_pd(best);
+            while (i + 8 <= n) {
+                __m128d c0 = _mm_cmplt_pd(_mm_loadu_pd(p + i), vbest);
+                __m128d c1 = _mm_cmplt_pd(_mm_loadu_pd(p + i + 2), vbest);
+                __m128d c2 = _mm_cmplt_pd(_mm_loadu_pd(p + i + 4), vbest);
+                __m128d c3 = _mm_cmplt_pd(_mm_loadu_pd(p + i + 6), vbest);
+                __m128d any = _mm_or_pd(_mm_or_pd(c0, c1), _mm_or_pd(c2, c3));
+                if (_mm_movemask_pd(any) != 0) {
+                    for (Py_ssize_t k = 0; k < 8; k++) {
+                        double x = p[i + k];
+                        if (x < best) {
+                            best = x;
+                        }
+                    }
+                    vbest = _mm_set1_pd(best);
+                }
+                i += 8;
+            }
+        }
+        else {
+            __m128d vbest = _mm_set1_pd(best);
+            while (i + 8 <= n) {
+                __m128d c0 = _mm_cmpgt_pd(_mm_loadu_pd(p + i), vbest);
+                __m128d c1 = _mm_cmpgt_pd(_mm_loadu_pd(p + i + 2), vbest);
+                __m128d c2 = _mm_cmpgt_pd(_mm_loadu_pd(p + i + 4), vbest);
+                __m128d c3 = _mm_cmpgt_pd(_mm_loadu_pd(p + i + 6), vbest);
+                __m128d any = _mm_or_pd(_mm_or_pd(c0, c1), _mm_or_pd(c2, c3));
+                if (_mm_movemask_pd(any) != 0) {
+                    for (Py_ssize_t k = 0; k < 8; k++) {
+                        double x = p[i + k];
+                        if (x > best) {
+                            best = x;
+                        }
+                    }
+                    vbest = _mm_set1_pd(best);
+                }
+                i += 8;
+            }
+        }
+#endif
+        if (is_min) {
+            for (; i < n; i++) {
+                double x = p[i];
+                if (x < best) {
+                    best = x;
+                }
+            }
+        }
+        else {
+            for (; i < n; i++) {
+                double x = p[i];
+                if (x > best) {
+                    best = x;
+                }
+            }
+        }
+        return best;
+    }
+
+    if (is_min) {
+        for (; i < n; i++) {
+            double x;
+            memcpy(&x, raw + (size_t)i * sizeof(double), sizeof(double));
+            if (x < best) {
+                best = x;
+            }
+        }
+    }
+    else {
+        for (; i < n; i++) {
+            double x;
+            memcpy(&x, raw + (size_t)i * sizeof(double), sizeof(double));
+            if (x > best) {
+                best = x;
+            }
+        }
+    }
+    return best;
+}
+
+static PyObject *
+all_any_sequence_fast(PyObject *iterable, int is_list, int is_all)
+{
+    Py_ssize_t i = 0;
+    if (!is_list) {
+        PyObject **items = ((PyTupleObject *)iterable)->ob_item;
+        Py_ssize_t n = PyTuple_GET_SIZE(iterable);
+        for (; i < n; i++) {
+#if defined(__GNUC__) || defined(__clang__)
+            if (i + 8 < n) {
+                __builtin_prefetch(items[i + 8], 0, 0);
+            }
+#endif
+            PyObject *item = items[i];
+            int t = bltin_fast_is_true(item);
+            if (t < 0) {
+                t = PyObject_IsTrue(item);
+                if (t < 0) {
+                    return NULL;
+                }
+            }
+            if (is_all ? (t == 0) : (t != 0)) {
+                return PyBool_FromLong(!is_all);
+            }
+        }
+        return PyBool_FromLong(is_all);
+    }
+
+    for (;;) {
+        int short_circuit = 0;
+        PyObject *slow_item = NULL;
+
+        Py_BEGIN_CRITICAL_SECTION(iterable);
+        Py_ssize_t n = PyList_GET_SIZE(iterable);
+        PyObject **items = ((PyListObject *)iterable)->ob_item;
+        for (; i < n; i++) {
+#if defined(__GNUC__) || defined(__clang__)
+            if (i + 8 < n) {
+                __builtin_prefetch(items[i + 8], 0, 0);
+            }
+#endif
+            PyObject *item = items[i];
+            int t = bltin_fast_is_true(item);
+            if (t < 0) {
+                slow_item = Py_NewRef(item);
+                i++;
+                break;
+            }
+            if (is_all ? (t == 0) : (t != 0)) {
+                short_circuit = 1;
+                break;
+            }
+        }
+        Py_END_CRITICAL_SECTION();
+
+        if (short_circuit) {
+            return PyBool_FromLong(!is_all);
+        }
+        if (slow_item == NULL) {
+            return PyBool_FromLong(is_all);
+        }
+        int cmp = PyObject_IsTrue(slow_item);
+        Py_DECREF(slow_item);
+        if (cmp < 0) {
+            return NULL;
+        }
+        if (is_all ? (cmp == 0) : (cmp > 0)) {
+            return PyBool_FromLong(!is_all);
+        }
+    }
+}
+
+static inline int
+bltin_latin1_cmp_lt(const Py_UCS1 *a, Py_ssize_t alen,
+                    const Py_UCS1 *b, Py_ssize_t blen)
+{
+    Py_ssize_t minlen = alen < blen ? alen : blen;
+    if (minlen > 0) {
+        if (a[0] != b[0]) {
+            return a[0] < b[0];
+        }
+        if (minlen > 1) {
+            int c = memcmp(a + 1, b + 1, (size_t)(minlen - 1));
+            if (c != 0) {
+                return c < 0;
+            }
+        }
+    }
+    return alen < blen;
+}
+
+static PyObject *
+min_max_sequence_fast(PyObject *iterable, int is_list, int op,
+                      PyObject *defaultval, const char *name)
+{
+    Py_ssize_t i = 0;
+    Py_ssize_t n = 0;
+    PyObject *best_obj = NULL;
+    int completed = 0;
+
+    if (is_list) {
+        Py_BEGIN_CRITICAL_SECTION(iterable);
+        n = PyList_GET_SIZE(iterable);
+        if (n > 0) {
+            PyObject **items = ((PyListObject *)iterable)->ob_item;
+            PyObject *first = items[0];
+            best_obj = first;
+            if (n == 1) {
+                i = 1;
+                completed = 1;
+            }
+            else if (PyLong_CheckExact(first) &&
+                     _PyLong_IsCompact((PyLongObject *)first))
+            {
+                intptr_t best_val = _PyLong_CompactValue((PyLongObject *)first);
+                if (op == Py_LT) {
+                    for (i = 1; i < n; i++) {
+#if defined(__GNUC__) || defined(__clang__)
+                        if (i + 8 < n) {
+                            __builtin_prefetch(items[i + 8], 0, 0);
+                        }
+#endif
+                        PyObject *item = items[i];
+                        if (PyLong_CheckExact(item) &&
+                            _PyLong_IsCompact((PyLongObject *)item))
+                        {
+                            intptr_t v = _PyLong_CompactValue((PyLongObject *)item);
+                            if (v < best_val) {
+                                best_val = v;
+                                best_obj = item;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                else {
+                    for (i = 1; i < n; i++) {
+#if defined(__GNUC__) || defined(__clang__)
+                        if (i + 8 < n) {
+                            __builtin_prefetch(items[i + 8], 0, 0);
+                        }
+#endif
+                        PyObject *item = items[i];
+                        if (PyLong_CheckExact(item) &&
+                            _PyLong_IsCompact((PyLongObject *)item))
+                        {
+                            intptr_t v = _PyLong_CompactValue((PyLongObject *)item);
+                            if (v > best_val) {
+                                best_val = v;
+                                best_obj = item;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                completed = (i == n);
+            }
+            else if (PyFloat_CheckExact(first)) {
+                double best_val = PyFloat_AS_DOUBLE(first);
+                if (op == Py_LT) {
+                    for (i = 1; i < n; i++) {
+#if defined(__GNUC__) || defined(__clang__)
+                        if (i + 8 < n) {
+                            __builtin_prefetch(items[i + 8], 0, 0);
+                        }
+#endif
+                        PyObject *item = items[i];
+                        if (PyFloat_CheckExact(item)) {
+                            double v = PyFloat_AS_DOUBLE(item);
+                            if (v < best_val) {
+                                best_val = v;
+                                best_obj = item;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                else {
+                    for (i = 1; i < n; i++) {
+#if defined(__GNUC__) || defined(__clang__)
+                        if (i + 8 < n) {
+                            __builtin_prefetch(items[i + 8], 0, 0);
+                        }
+#endif
+                        PyObject *item = items[i];
+                        if (PyFloat_CheckExact(item)) {
+                            double v = PyFloat_AS_DOUBLE(item);
+                            if (v > best_val) {
+                                best_val = v;
+                                best_obj = item;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                completed = (i == n);
+            }
+            else if (PyUnicode_CheckExact(first) &&
+                     PyUnicode_KIND(first) == PyUnicode_1BYTE_KIND)
+            {
+                const Py_UCS1 *best_data = PyUnicode_1BYTE_DATA(first);
+                Py_ssize_t best_len = PyUnicode_GET_LENGTH(first);
+                if (op == Py_LT) {
+                    for (i = 1; i < n; i++) {
+                        PyObject *item = items[i];
+                        if (PyUnicode_CheckExact(item) &&
+                            PyUnicode_KIND(item) == PyUnicode_1BYTE_KIND)
+                        {
+                            const Py_UCS1 *d = PyUnicode_1BYTE_DATA(item);
+                            Py_ssize_t dl = PyUnicode_GET_LENGTH(item);
+                            if (bltin_latin1_cmp_lt(d, dl, best_data, best_len)) {
+                                best_data = d;
+                                best_len = dl;
+                                best_obj = item;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                else {
+                    for (i = 1; i < n; i++) {
+                        PyObject *item = items[i];
+                        if (PyUnicode_CheckExact(item) &&
+                            PyUnicode_KIND(item) == PyUnicode_1BYTE_KIND)
+                        {
+                            const Py_UCS1 *d = PyUnicode_1BYTE_DATA(item);
+                            Py_ssize_t dl = PyUnicode_GET_LENGTH(item);
+                            if (bltin_latin1_cmp_lt(best_data, best_len, d, dl)) {
+                                best_data = d;
+                                best_len = dl;
+                                best_obj = item;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                completed = (i == n);
+            }
+            else {
+                i = 1;
+            }
+            Py_INCREF(best_obj);
+        }
+        Py_END_CRITICAL_SECTION();
+    }
+    else {
+        n = PyTuple_GET_SIZE(iterable);
+        if (n > 0) {
+            PyObject **items = ((PyTupleObject *)iterable)->ob_item;
+            PyObject *first = items[0];
+            best_obj = first;
+            if (n == 1) {
+                i = 1;
+                completed = 1;
+            }
+            else if (PyLong_CheckExact(first) &&
+                     _PyLong_IsCompact((PyLongObject *)first))
+            {
+                intptr_t best_val = _PyLong_CompactValue((PyLongObject *)first);
+                if (op == Py_LT) {
+                    for (i = 1; i < n; i++) {
+#if defined(__GNUC__) || defined(__clang__)
+                        if (i + 8 < n) {
+                            __builtin_prefetch(items[i + 8], 0, 0);
+                        }
+#endif
+                        PyObject *item = items[i];
+                        if (PyLong_CheckExact(item) &&
+                            _PyLong_IsCompact((PyLongObject *)item))
+                        {
+                            intptr_t v = _PyLong_CompactValue((PyLongObject *)item);
+                            if (v < best_val) {
+                                best_val = v;
+                                best_obj = item;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                else {
+                    for (i = 1; i < n; i++) {
+#if defined(__GNUC__) || defined(__clang__)
+                        if (i + 8 < n) {
+                            __builtin_prefetch(items[i + 8], 0, 0);
+                        }
+#endif
+                        PyObject *item = items[i];
+                        if (PyLong_CheckExact(item) &&
+                            _PyLong_IsCompact((PyLongObject *)item))
+                        {
+                            intptr_t v = _PyLong_CompactValue((PyLongObject *)item);
+                            if (v > best_val) {
+                                best_val = v;
+                                best_obj = item;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                completed = (i == n);
+            }
+            else if (PyFloat_CheckExact(first)) {
+                double best_val = PyFloat_AS_DOUBLE(first);
+                if (op == Py_LT) {
+                    for (i = 1; i < n; i++) {
+#if defined(__GNUC__) || defined(__clang__)
+                        if (i + 8 < n) {
+                            __builtin_prefetch(items[i + 8], 0, 0);
+                        }
+#endif
+                        PyObject *item = items[i];
+                        if (PyFloat_CheckExact(item)) {
+                            double v = PyFloat_AS_DOUBLE(item);
+                            if (v < best_val) {
+                                best_val = v;
+                                best_obj = item;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                else {
+                    for (i = 1; i < n; i++) {
+#if defined(__GNUC__) || defined(__clang__)
+                        if (i + 8 < n) {
+                            __builtin_prefetch(items[i + 8], 0, 0);
+                        }
+#endif
+                        PyObject *item = items[i];
+                        if (PyFloat_CheckExact(item)) {
+                            double v = PyFloat_AS_DOUBLE(item);
+                            if (v > best_val) {
+                                best_val = v;
+                                best_obj = item;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                completed = (i == n);
+            }
+            else if (PyUnicode_CheckExact(first) &&
+                     PyUnicode_KIND(first) == PyUnicode_1BYTE_KIND)
+            {
+                const Py_UCS1 *best_data = PyUnicode_1BYTE_DATA(first);
+                Py_ssize_t best_len = PyUnicode_GET_LENGTH(first);
+                if (op == Py_LT) {
+                    for (i = 1; i < n; i++) {
+                        PyObject *item = items[i];
+                        if (PyUnicode_CheckExact(item) &&
+                            PyUnicode_KIND(item) == PyUnicode_1BYTE_KIND)
+                        {
+                            const Py_UCS1 *d = PyUnicode_1BYTE_DATA(item);
+                            Py_ssize_t dl = PyUnicode_GET_LENGTH(item);
+                            if (bltin_latin1_cmp_lt(d, dl, best_data, best_len)) {
+                                best_data = d;
+                                best_len = dl;
+                                best_obj = item;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                else {
+                    for (i = 1; i < n; i++) {
+                        PyObject *item = items[i];
+                        if (PyUnicode_CheckExact(item) &&
+                            PyUnicode_KIND(item) == PyUnicode_1BYTE_KIND)
+                        {
+                            const Py_UCS1 *d = PyUnicode_1BYTE_DATA(item);
+                            Py_ssize_t dl = PyUnicode_GET_LENGTH(item);
+                            if (bltin_latin1_cmp_lt(best_data, best_len, d, dl)) {
+                                best_data = d;
+                                best_len = dl;
+                                best_obj = item;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                completed = (i == n);
+            }
+            else {
+                i = 1;
+            }
+            Py_INCREF(best_obj);
+        }
+    }
+
+    if (best_obj == NULL) {
+        if (defaultval != NULL) {
+            return Py_NewRef(defaultval);
+        }
+        PyErr_Format(PyExc_ValueError, "%s() iterable argument is empty", name);
+        return NULL;
+    }
+    if (completed) {
+        return best_obj;
+    }
+
+    if (is_list) {
+        for (;;) {
+            PyObject *item = NULL;
+            Py_BEGIN_CRITICAL_SECTION(iterable);
+            if (i < PyList_GET_SIZE(iterable)) {
+                item = Py_NewRef(PyList_GET_ITEM(iterable, i));
+                i++;
+            }
+            Py_END_CRITICAL_SECTION();
+            if (item == NULL) {
+                break;
+            }
+            int cmp = PyObject_RichCompareBool(item, best_obj, op);
+            if (cmp < 0) {
+                Py_DECREF(item);
+                Py_DECREF(best_obj);
+                return NULL;
+            }
+            if (cmp > 0) {
+                Py_DECREF(best_obj);
+                best_obj = item;
+            }
+            else {
+                Py_DECREF(item);
+            }
+        }
+    }
+    else {
+        PyObject **titems = ((PyTupleObject *)iterable)->ob_item;
+        Py_ssize_t tlen = PyTuple_GET_SIZE(iterable);
+        for (; i < tlen; i++) {
+            PyObject *item = titems[i];
+            int cmp = PyObject_RichCompareBool(item, best_obj, op);
+            if (cmp < 0) {
+                Py_DECREF(best_obj);
+                return NULL;
+            }
+            if (cmp > 0) {
+                Py_SETREF(best_obj, Py_NewRef(item));
+            }
+        }
+    }
+    return best_obj;
+}
+
 #include "clinic/bltinmodule.c.h"
 
 #ifdef HAVE_UNISTD_H
@@ -321,6 +1245,67 @@ static PyObject *
 builtin_all(PyObject *module, PyObject *iterable)
 /*[clinic end generated code: output=ca2a7127276f79b3 input=1a7c5d1bc3438a21]*/
 {
+    if (PyList_CheckExact(iterable)) {
+        return all_any_sequence_fast(iterable, 1, 1);
+    }
+    if (PyTuple_CheckExact(iterable)) {
+        return all_any_sequence_fast(iterable, 0, 1);
+    }
+    if (PyBytes_CheckExact(iterable)) {
+        Py_ssize_t n = PyBytes_GET_SIZE(iterable);
+        if (n == 0) {
+            Py_RETURN_TRUE;
+        }
+        return PyBool_FromLong(
+            bltin_bytes_all((const unsigned char *)PyBytes_AS_STRING(iterable), n));
+    }
+#ifndef Py_GIL_DISABLED
+    if (PyByteArray_CheckExact(iterable)) {
+        Py_ssize_t n = PyByteArray_GET_SIZE(iterable);
+        if (n == 0) {
+            Py_RETURN_TRUE;
+        }
+        return PyBool_FromLong(
+            bltin_bytes_all((const unsigned char *)PyByteArray_AS_STRING(iterable), n));
+    }
+#endif
+    if (PyRange_Check(iterable)) {
+        PyObject *r_start, *r_step, *r_len;
+        if (_PyRange_GetComponents(iterable, &r_start, &r_step, &r_len)) {
+            if (_PyLong_IsZero((PyLongObject *)r_len)) {
+                Py_RETURN_TRUE;
+            }
+            if (_PyLong_IsZero((PyLongObject *)r_start)) {
+                Py_RETURN_FALSE;
+            }
+            if (_PyLong_IsNegative((PyLongObject *)r_start) ==
+                _PyLong_IsNegative((PyLongObject *)r_step))
+            {
+                /* Same sign: range moves strictly away from 0. */
+                Py_RETURN_TRUE;
+            }
+            int ov_a = 0, ov_d = 0, ov_n = 0;
+            long long rstart = PyLong_AsLongLongAndOverflow(r_start, &ov_a);
+            long long rstep = PyLong_AsLongLongAndOverflow(r_step, &ov_d);
+            long long rlen = PyLong_AsLongLongAndOverflow(r_len, &ov_n);
+            if (ov_a == 0 && ov_d == 0 && ov_n == 0 && rlen > 0) {
+                uint64_t a = (rstart < 0) ? (0ULL - (uint64_t)rstart) : (uint64_t)rstart;
+                uint64_t d = (rstep < 0) ? (0ULL - (uint64_t)rstep) : (uint64_t)rstep;
+                int has_zero = (a % d == 0) && ((a / d) < (uint64_t)rlen);
+                return PyBool_FromLong(!has_zero);
+            }
+            int has_zero = PySequence_Contains(iterable, _PyLong_GetZero());
+            if (has_zero < 0) {
+                return NULL;
+            }
+            return PyBool_FromLong(!has_zero);
+        }
+    }
+    if (PyUnicode_CheckExact(iterable)) {
+        /* Every 1-character str yielded by str iteration is truthy. */
+        Py_RETURN_TRUE;
+    }
+
     PyObject *it, *item;
     PyObject *(*iternext)(PyObject *);
     int cmp;
@@ -370,6 +1355,49 @@ static PyObject *
 builtin_any(PyObject *module, PyObject *iterable)
 /*[clinic end generated code: output=fa65684748caa60e input=41d7451c23384f24]*/
 {
+    if (PyList_CheckExact(iterable)) {
+        return all_any_sequence_fast(iterable, 1, 0);
+    }
+    if (PyTuple_CheckExact(iterable)) {
+        return all_any_sequence_fast(iterable, 0, 0);
+    }
+    if (PyBytes_CheckExact(iterable)) {
+        Py_ssize_t n = PyBytes_GET_SIZE(iterable);
+        if (n == 0) {
+            Py_RETURN_FALSE;
+        }
+        return PyBool_FromLong(
+            bltin_bytes_any((const unsigned char *)PyBytes_AS_STRING(iterable), n));
+    }
+#ifndef Py_GIL_DISABLED
+    if (PyByteArray_CheckExact(iterable)) {
+        Py_ssize_t n = PyByteArray_GET_SIZE(iterable);
+        if (n == 0) {
+            Py_RETURN_FALSE;
+        }
+        return PyBool_FromLong(
+            bltin_bytes_any((const unsigned char *)PyByteArray_AS_STRING(iterable), n));
+    }
+#endif
+    if (PyRange_Check(iterable)) {
+        PyObject *r_start, *r_step, *r_len;
+        if (_PyRange_GetComponents(iterable, &r_start, &r_step, &r_len)) {
+            if (_PyLong_IsZero((PyLongObject *)r_len)) {
+                Py_RETURN_FALSE;
+            }
+            if (_PyLong_IsCompact((PyLongObject *)r_len) &&
+                _PyLong_CompactValue((PyLongObject *)r_len) == 1)
+            {
+                return PyBool_FromLong(!_PyLong_IsZero((PyLongObject *)r_start));
+            }
+            /* len >= 2 with non-zero step guarantees at least one non-zero element. */
+            Py_RETURN_TRUE;
+        }
+    }
+    if (PyUnicode_CheckExact(iterable)) {
+        return PyBool_FromLong(PyUnicode_GET_LENGTH(iterable) != 0);
+    }
+
     PyObject *it, *item;
     PyObject *(*iternext)(PyObject *);
     int cmp;
@@ -1820,6 +2848,25 @@ min_max(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames, int op)
         return NULL;
     }
 
+    if (nargs == 2 && kwnames == NULL) {
+        PyObject *a = args[0];
+        PyObject *b = args[1];
+        if (PyLong_CheckExact(a) && PyLong_CheckExact(b) &&
+            _PyLong_BothAreCompact((PyLongObject *)a, (PyLongObject *)b))
+        {
+            intptr_t va = _PyLong_CompactValue((PyLongObject *)a);
+            intptr_t vb = _PyLong_CompactValue((PyLongObject *)b);
+            PyObject *win = (op == Py_LT ? (vb < va) : (vb > va)) ? b : a;
+            return Py_NewRef(win);
+        }
+        if (PyFloat_CheckExact(a) && PyFloat_CheckExact(b)) {
+            double da = PyFloat_AS_DOUBLE(a);
+            double db = PyFloat_AS_DOUBLE(b);
+            PyObject *win = (op == Py_LT ? (db < da) : (db > da)) ? b : a;
+            return Py_NewRef(win);
+        }
+    }
+
     if (kwnames != NULL && !_PyArg_ParseStackAndKeywords(args + nargs, 0, kwnames, _parser,
                                                          &keyfunc, &defaultval)) {
         return NULL;
@@ -1833,15 +2880,146 @@ min_max(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames, int op)
         return NULL;
     }
 
+    if (keyfunc == Py_None) {
+        keyfunc = NULL;
+    }
+
+    if (!positional && keyfunc == NULL) {
+        PyObject *iterable = args[0];
+        if (PyList_CheckExact(iterable)) {
+            return min_max_sequence_fast(iterable, 1, op, defaultval, name);
+        }
+        if (PyTuple_CheckExact(iterable)) {
+            return min_max_sequence_fast(iterable, 0, op, defaultval, name);
+        }
+        if (PyBytes_CheckExact(iterable)) {
+            Py_ssize_t n = PyBytes_GET_SIZE(iterable);
+            if (n == 0) {
+                if (defaultval != NULL) {
+                    return Py_NewRef(defaultval);
+                }
+                PyErr_Format(PyExc_ValueError,
+                             "%s() iterable argument is empty", name);
+                return NULL;
+            }
+            unsigned char best = bltin_bytes_minmax(
+                (const unsigned char *)PyBytes_AS_STRING(iterable), n, op == Py_LT);
+            return Py_NewRef(_PyLong_FromUnsignedChar(best));
+        }
+#ifndef Py_GIL_DISABLED
+        if (PyByteArray_CheckExact(iterable)) {
+            Py_ssize_t n = PyByteArray_GET_SIZE(iterable);
+            if (n == 0) {
+                if (defaultval != NULL) {
+                    return Py_NewRef(defaultval);
+                }
+                PyErr_Format(PyExc_ValueError,
+                             "%s() iterable argument is empty", name);
+                return NULL;
+            }
+            unsigned char best = bltin_bytes_minmax(
+                (const unsigned char *)PyByteArray_AS_STRING(iterable),
+                n, op == Py_LT);
+            return Py_NewRef(_PyLong_FromUnsignedChar(best));
+        }
+#endif
+        if (PyRange_Check(iterable)) {
+            PyObject *r_start, *r_step, *r_len;
+            if (_PyRange_GetComponents(iterable, &r_start, &r_step, &r_len)) {
+                if (_PyLong_IsZero((PyLongObject *)r_len)) {
+                    if (defaultval != NULL) {
+                        return Py_NewRef(defaultval);
+                    }
+                    PyErr_Format(PyExc_ValueError,
+                                 "%s() iterable argument is empty", name);
+                    return NULL;
+                }
+                int pick_first = (op == Py_LT)
+                    ? _PyLong_IsPositive((PyLongObject *)r_step)
+                    : _PyLong_IsNegative((PyLongObject *)r_step);
+                if (pick_first ||
+                    (_PyLong_IsCompact((PyLongObject *)r_len) &&
+                     _PyLong_CompactValue((PyLongObject *)r_len) == 1))
+                {
+                    return Py_NewRef(r_start);
+                }
+                int ov_a = 0, ov_d = 0, ov_n = 0;
+                long long rstart = PyLong_AsLongLongAndOverflow(r_start, &ov_a);
+                long long rstep = PyLong_AsLongLongAndOverflow(r_step, &ov_d);
+                long long rlen = PyLong_AsLongLongAndOverflow(r_len, &ov_n);
+                if (ov_a == 0 && ov_d == 0 && ov_n == 0 && rlen > 1) {
+#if defined(__GNUC__) || defined(__clang__)
+                    long long prod = 0, last = 0;
+                    if (!__builtin_mul_overflow(rlen - 1, rstep, &prod) &&
+                        !__builtin_add_overflow(rstart, prod, &last))
+                    {
+                        return PyLong_FromLongLong(last);
+                    }
+#endif
+                }
+                PyObject *diff = PyNumber_Subtract(r_len, _PyLong_GetOne());
+                if (diff == NULL) {
+                    return NULL;
+                }
+                PyObject *prod = PyNumber_Multiply(diff, r_step);
+                Py_DECREF(diff);
+                if (prod == NULL) {
+                    return NULL;
+                }
+                PyObject *last_obj = PyNumber_Add(r_start, prod);
+                Py_DECREF(prod);
+                return last_obj;
+            }
+        }
+        if (PyObject_CheckBuffer(iterable)) {
+            int is_fast_buf = PyMemoryView_Check(iterable);
+            if (!is_fast_buf) {
+                is_fast_buf = bltin_is_exact_array_type(Py_TYPE(iterable));
+                if (is_fast_buf < 0) {
+                    return NULL;
+                }
+            }
+            if (is_fast_buf) {
+                Py_buffer view;
+                if (PyObject_GetBuffer(iterable, &view, PyBUF_ND | PyBUF_FORMAT) == 0) {
+                    if (view.ndim == 1 &&
+                        view.itemsize == (Py_ssize_t)sizeof(double) &&
+                        view.format != NULL &&
+                        view.format[0] == 'd' && view.format[1] == '\0' &&
+                        PyBuffer_IsContiguous(&view, 'C'))
+                    {
+                        Py_ssize_t n = view.len / (Py_ssize_t)sizeof(double);
+                        if (n == 0) {
+                            PyBuffer_Release(&view);
+                            if (defaultval != NULL) {
+                                return Py_NewRef(defaultval);
+                            }
+                            PyErr_Format(PyExc_ValueError,
+                                         "%s() iterable argument is empty", name);
+                            return NULL;
+                        }
+                        double best = bltin_double_minmax(
+                            (const char *)view.buf, n, op == Py_LT);
+                        PyBuffer_Release(&view);
+                        return PyFloat_FromDouble(best);
+                    }
+                    PyBuffer_Release(&view);
+                }
+                else if (PyErr_ExceptionMatches(PyExc_MemoryError)) {
+                    return NULL;
+                }
+                else {
+                    PyErr_Clear();
+                }
+            }
+        }
+    }
+
     if (!positional) {
         it = PyObject_GetIter(args[0]);
         if (it == NULL) {
             return NULL;
         }
-    }
-
-    if (keyfunc == Py_None) {
-        keyfunc = NULL;
     }
 
     maxitem = NULL; /* the result */
@@ -2671,44 +3849,6 @@ sum_u64_bit_length(uint64_t v)
 }
 #endif
 
-static int
-sum_is_exact_array_type(PyTypeObject *tp)
-{
-    if (!(tp->tp_flags & Py_TPFLAGS_IMMUTABLETYPE) ||
-        tp->tp_base != &PyBaseObject_Type ||
-        strcmp(tp->tp_name, "array.array") != 0)
-    {
-        return 0;
-    }
-    PyObject *modules = _PyImport_GetModules(_PyInterpreterState_GET());
-    if (modules == NULL) {
-        return 0;
-    }
-    PyObject *arr_mod = NULL;
-    int rc = PyDict_GetItemStringRef(modules, "array", &arr_mod);
-    if (rc <= 0) {
-        return rc;
-    }
-    int is_match = 0;
-    if (PyModule_Check(arr_mod)) {
-        PyObject *arr_dict = PyModule_GetDict(arr_mod);
-        if (arr_dict != NULL) {
-            PyObject *arr_type = NULL;
-            rc = PyDict_GetItemStringRef(arr_dict, "array", &arr_type);
-            if (rc < 0) {
-                Py_DECREF(arr_mod);
-                return -1;
-            }
-            if (rc > 0) {
-                is_match = (arr_type == (PyObject *)tp);
-                Py_DECREF(arr_type);
-            }
-        }
-    }
-    Py_DECREF(arr_mod);
-    return is_match;
-}
-
 static PyObject *
 sum_sequence_fast(PyObject *iterable, PyObject *start, int is_list)
 {
@@ -3056,13 +4196,18 @@ builtin_sum_impl(PyObject *module, PyObject *iterable, PyObject *start)
             }
         }
     }
-    else if (PyBytes_CheckExact(iterable) || PyByteArray_CheckExact(iterable)) {
+    else if (PyBytes_CheckExact(iterable)
+#ifndef Py_GIL_DISABLED
+             || PyByteArray_CheckExact(iterable)
+#endif
+            )
+    {
         if (start == NULL || PyLong_CheckExact(start)) {
-            int is_ba = PyByteArray_CheckExact(iterable);
             uint64_t total = 0;
             Py_ssize_t n;
             int overflow_len = 0;
-            Py_BEGIN_CRITICAL_SECTION(iterable);
+#ifndef Py_GIL_DISABLED
+            int is_ba = PyByteArray_CheckExact(iterable);
             n = is_ba ? PyByteArray_GET_SIZE(iterable) : PyBytes_GET_SIZE(iterable);
             if (n > PY_SSIZE_T_MAX / 256) {
                 overflow_len = 1;
@@ -3073,7 +4218,16 @@ builtin_sum_impl(PyObject *module, PyObject *iterable, PyObject *start)
                     : (const unsigned char *)PyBytes_AS_STRING(iterable);
                 total = bltin_sum_uint8(buf, n);
             }
-            Py_END_CRITICAL_SECTION();
+#else
+            n = PyBytes_GET_SIZE(iterable);
+            if (n > PY_SSIZE_T_MAX / 256) {
+                overflow_len = 1;
+            }
+            else if (n > 0) {
+                total = bltin_sum_uint8(
+                    (const unsigned char *)PyBytes_AS_STRING(iterable), n);
+            }
+#endif
 
             if (!overflow_len) {
                 if (n == 0) {
@@ -3110,7 +4264,7 @@ builtin_sum_impl(PyObject *module, PyObject *iterable, PyObject *start)
     {
         int is_fast_buf = PyMemoryView_Check(iterable);
         if (!is_fast_buf) {
-            is_fast_buf = sum_is_exact_array_type(Py_TYPE(iterable));
+            is_fast_buf = bltin_is_exact_array_type(Py_TYPE(iterable));
             if (is_fast_buf < 0) {
                 return NULL;
             }
