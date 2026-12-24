@@ -66,8 +66,9 @@
 #define AJ_MAX_INLINE_LOCALS  8
 #define AJ_MAX_STACK         16
 #define AJ_MAX_BC_LEN       512
-#define AJ_MAX_INSNS       8192
-#define AJ_MAX_PATCHES      512
+#define AJ_MAX_INSNS      12288
+#define AJ_MAX_PATCHES     1024
+#define AJ_MAX_LITS          64
 #define AJ_SLAB_SIZE       (256U * 1024U)
 #define AJ_MAX_TOTAL_BYTES (16U * 1024U * 1024U)
 #define AJ_BREAKER_PERIOD  4096
@@ -144,6 +145,8 @@ typedef enum {
     AJ_INT_MATH_CEIL  = 9,
     AJ_INT_MATH_TRUNC = 10,
     AJ_INT_MATH_FMA   = 11,
+    AJ_INT_FLOAT      = 12,
+    AJ_INT_INT        = 13,
 } AJIntrinsicId;
 
 typedef enum {
@@ -159,11 +162,55 @@ typedef enum {
 } AJGlobalKind;
 
 typedef enum {
-    AJ_LOOP_WHILE = 0,
-    AJ_LOOP_RANGE = 1,
-    AJ_LOOP_LIST  = 2,
-    AJ_LOOP_TUPLE = 3,
+    AJ_LOOP_WHILE     = 0,
+    AJ_LOOP_RANGE     = 1,
+    AJ_LOOP_LIST      = 2,
+    AJ_LOOP_TUPLE     = 3,
+    AJ_LOOP_SEQBUF    = 4, /* bytes / bytearray / array.array iterator */
+    AJ_LOOP_ENUMERATE = 5, /* enumerate(seq[, start]) + UNPACK_SEQUENCE 2 */
+    AJ_LOOP_ZIP2      = 6, /* zip(seq0, seq1) (strict=False) + UNPACK_SEQUENCE 2 */
 } AJLoopKind;
+
+typedef enum {
+    AJ_SIT_NONE      = 0,
+    AJ_SIT_RANGE     = 1,
+    AJ_SIT_LIST      = 2,
+    AJ_SIT_TUPLE     = 3,
+    AJ_SIT_BYTES     = 4,
+    AJ_SIT_BYTEARRAY = 5,
+    AJ_SIT_ARRAY     = 6,
+} AJSeqIterKind;
+
+/* Private CPython 3.13 iterator layouts (guarded by tp_basicsize checks at runtime) */
+typedef struct {
+    PyObject_HEAD
+    Py_ssize_t en_index;
+    PyObject  *en_sit;
+    PyObject  *en_result;
+    PyObject  *en_longindex;
+    PyObject  *one;
+} AJEnumObject;
+
+typedef struct {
+    PyObject_HEAD
+    Py_ssize_t tuplesize;
+    PyObject  *ittuple;
+    PyObject  *result;
+    int        strict;
+} AJZipObject;
+
+typedef struct {
+    PyObject_HEAD
+    Py_ssize_t it_index;
+    PyObject  *it_seq;
+} AJBytesOrBAIterObject;
+
+typedef struct {
+    PyObject_HEAD
+    Py_ssize_t index;
+    PyObject  *ao;
+    PyObject *(*getitem)(PyObject *, Py_ssize_t);
+} AJArrayIterObject;
 
 /* Runtime context passed in x19 to compiled ARM64 code.
  * Every field is 8-byte aligned and within [0..32760] for single-insn LDR/STR. */
@@ -199,6 +246,15 @@ typedef struct {
     int64_t    range_len;
     int64_t    snap_range_start;
     int64_t    snap_range_len;
+    int64_t    iter0_orig_len;
+    int64_t    iter1_start;
+    int64_t    iter1_step;
+    int64_t    iter1_idx_end;
+    void      *iter1_ptr;
+    void      *append_list;
+    void      *append_fn_f64;
+    void      *append_fn_i64;
+    void      *append_fn_bool;
     int64_t    ret_i64;
     double     ret_f64;
     int64_t    exit_pc;
@@ -275,21 +331,86 @@ typedef struct {
     uint32_t      buf_tp_version; /* tp_version_tag guarding buf_type against heap-type ABA */
 } AJContSpec;
 
+#define AJ_MAX_AFFINE_BCE 8
+
 typedef struct {
-    int      hdr_pc;         /* absolute bytecode PC of inner loop header */
-    int      back_end_pc;    /* exclusive end PC after last back-edge to hdr_pc */
-    int      exhausted_pc;   /* for FOR_ITER_RANGE: for_end + 2; else -1 */
-    uint8_t  depth;          /* 1..AJ_MAX_NEST_DEPTH-1 */
-    uint8_t  is_for_range;   /* 1=virtualized FOR_ITER_RANGE, 0=inner while */
-    uint8_t  is_unit_step;   /* 1 if inner range() has 1 or 2 args (compile-time step == 1) */
-    uint8_t  iv_local;       /* local idx of FOR_ITER_RANGE IV, or 0xFF */
-    uint8_t  has_fault;
-    uint8_t  mutates_mem;
-    uint8_t  bce_cont_mask;  /* bitmask of cont_idx BCE'd by this inner FOR_ITER_RANGE */
-    uint8_t  n_enclosing_fors;
-    uint8_t  enclosing_for_depths[AJ_MAX_NEST_DEPTH];
-    uint8_t  local_snap[AJ_MAX_LOCALS];
-    uint8_t  slot_snap[AJ_MAX_SLOTS];
+    uint8_t cont_idx;
+    int8_t  base_local;  /* -1 if constant-only offset (base=0), else invariant int local_idx */
+    int32_t const_off;   /* constant offset (usually 0) */
+} AJAffineBCE;
+
+typedef enum {
+    AJ_VEC_NONE  = 0,
+    AJ_VEC_SAXPY = 1, /* C[cbase+j] op= (scalar * B[bbase+j] | B[bbase+j] | scalar) */
+    AJ_VEC_BINOP = 2, /* C[cbase+j] = (A[abase+j] op B[bbase+j] | A op scalar | scalar op A) */
+    AJ_VEC_NBODY = 3, /* dx=xi-px[j]; dy=yi-py[j]; dz=zi-pz[j]; energy += 1.0 / math.sqrt(dx^2+dy^2+dz^2+eps) */
+    AJ_VEC_SQRT  = 4, /* s += math.sqrt(a[i] [+ const]) */
+} AJVecKind;
+
+typedef struct {
+    uint8_t kind;            /* AJVecKind */
+    uint8_t dst_cont;        /* C (SAXPY/BINOP) */
+    int8_t  dst_base_local;  /* -1 or invariant int local */
+    int32_t dst_const_off;
+    uint8_t src0_cont;       /* B (SAXPY) / A (BINOP) / px (NBODY) / a (SQRT) */
+    int8_t  src0_base_local;
+    int32_t src0_const_off;
+    uint8_t src1_cont;       /* B (BINOP) / py (NBODY) */
+    int8_t  src1_base_local;
+    int32_t src1_const_off;
+    uint8_t src2_cont;       /* pz (NBODY) */
+    uint8_t has_src0;
+    uint8_t has_src1;
+    uint8_t has_scalar;
+    uint8_t scalar_is_const; /* 0=float local, 1=const_f64 */
+    uint8_t scalar_local;
+    uint8_t scalar_on_left;
+    uint8_t acc_op;          /* NB_ADD / NB_SUBTRACT / NB_MULTIPLY */
+    double  scalar_const;
+    uint8_t aux_locals[7];   /* NBODY: xi,yi,zi,dx,dy,dz,energy; SQRT: acc_local */
+} AJVecSpec;
+
+typedef struct {
+    uint8_t valid;          /* 1 if 4x pure-ALU unrolling with static overflow elim applies */
+    uint8_t is_for_range;   /* 1 = unit-step FOR_ITER_RANGE, 0 = while */
+    uint8_t iv_local;       /* induction variable local idx */
+    uint8_t lim_is_const;   /* (while only) 1 = const limit, 0 = invariant int local */
+    uint8_t lim_local;      /* (while only) limit local idx */
+    uint8_t cmp_inclusive;  /* (while only) 0 = <, 1 = <= */
+    uint8_t has_init_load;  /* (for only) 1 if STORE_FAST_LOAD_FAST(iv, init_load_loc) */
+    uint8_t init_load_loc;
+    uint8_t use_regs;       /* (for only) 1 if range lives in X_RSTA/X_RSTP/X_RLEN */
+    uint8_t depth;          /* (for only) range depth if !use_regs */
+    uint8_t is_unit_step;   /* (for only) 1 if compile-time step == 1 */
+    int64_t lim_const;
+    int     body_start_pc;
+    int     body_end_pc;
+    int     exit_pc;        /* (while only) target PC when loop condition is false */
+    int     n_written;      /* 1..3 non-iv written int locals */
+    uint8_t written_locs[3];
+} AJPureAluSpec;
+
+typedef struct {
+    int         hdr_pc;         /* absolute bytecode PC of inner loop header */
+    int         back_end_pc;    /* exclusive end PC after last back-edge to hdr_pc */
+    int         exhausted_pc;   /* for FOR_ITER_RANGE: for_end + 2; else -1 */
+    uint8_t     depth;          /* 1..AJ_MAX_NEST_DEPTH-1 */
+    uint8_t     is_for_range;   /* 1=virtualized FOR_ITER_RANGE, 0=inner while */
+    uint8_t     is_unit_step;   /* 1 if inner range() has 1 or 2 args (compile-time step == 1) */
+    uint8_t     iv_local;       /* local idx of FOR_ITER_RANGE IV, or 0xFF */
+    uint8_t     iv_single_read; /* 1 if iv_local is read exactly once inside this loop */
+    uint8_t     has_fault;
+    uint8_t     mutates_mem;
+    uint8_t     bce_cont_mask;  /* bitmask of cont_idx BCE'd by this inner FOR_ITER_RANGE */
+    uint8_t     n_enclosing_fors;
+    uint8_t     enclosing_for_depths[AJ_MAX_NEST_DEPTH];
+    uint8_t     local_snap[AJ_MAX_LOCALS];
+    uint8_t     slot_snap[AJ_MAX_SLOTS];
+    uint32_t    written_locals_mask;
+    int         n_affine_bce;
+    AJAffineBCE affine_bce[AJ_MAX_AFFINE_BCE];
+    AJVecSpec   vec;
+    AJPureAluSpec pure_alu;
 } AJInnerLoop;
 
 typedef struct AngeloJitCode {
@@ -310,9 +431,25 @@ typedef struct AngeloJitCode {
     uint8_t       local_written[AJ_MAX_LOCALS];
     uint8_t       local_snap[AJ_MAX_LOCALS];
     int8_t        local_reg[AJ_MAX_LOCALS]; /* pinned reg or -1 */
-    uint8_t       iter_elem_type; /* for FOR_ITER_LIST/TUPLE: AJ_T_INT or AJ_T_FLOAT */
-    uint8_t       outer_iv_local; /* 0xFF if none */
+    uint8_t       iter_elem_type;  /* iter0 elem type (LIST/TUPLE/SEQBUF/ENUM/ZIP2) */
+    uint8_t       iter1_elem_type; /* iter1 elem type (ZIP2) */
+    uint8_t       iter0_sit_kind;  /* AJSeqIterKind for SEQBUF/ENUMERATE/ZIP2 */
+    uint8_t       iter1_sit_kind;  /* AJSeqIterKind for ZIP2 second iter */
+    uint8_t       iter0_buf_fmt;   /* AJBufFmt if iter0 is BYTES/BYTEARRAY/ARRAY */
+    uint8_t       iter1_buf_fmt;   /* AJBufFmt if iter1 is BYTES/BYTEARRAY/ARRAY */
+    uint8_t       has_list_append; /* 1 if PEP 709 LIST_APPEND used in loop */
+    PyTypeObject *iter_tp[2];      /* cached arrayiter type for O(1) runtime check */
+    uint32_t      iter_tp_ver[2];
+    PyTypeObject *iter_ao_tp[2];   /* cached underlying array.array type */
+    uint32_t      iter_ao_tp_ver[2];
+    uint8_t       outer_iv_local;  /* 0xFF if none */
     uint8_t       outer_bce_cont_mask;
+    uint32_t      outer_written_locals_mask;
+    uint32_t      local_fresh_mask; /* single-write locals always holding freshly boxed values */
+    int           n_outer_affine_bce;
+    AJAffineBCE   outer_affine_bce[AJ_MAX_AFFINE_BCE];
+    AJVecSpec     outer_vec;
+    AJPureAluSpec outer_pure_alu;
     uint8_t       uses_pyfloat_type;
     uint8_t       uses_pylong_type;
     int8_t        hoist_pyfloat_reg;
@@ -567,16 +704,27 @@ typedef struct {
 #define LBL_DEOPT_INNER_ROLLBACK_COMMON (-10)
 #define LBL_INNER_HDR_DEOPT(lid)       (-(11 + (lid)))
 #define LBL_INNER_ROLLBACK(lid)        (-(11 + AJ_MAX_INNER_LOOPS + (lid)))
-#define LBL_SPECIAL_COUNT              (12 + 2 * AJ_MAX_INNER_LOOPS)
+#define LBL_U4_OVF_RESTORE             (-(11 + 2 * AJ_MAX_INNER_LOOPS))
+#define LBL_SPECIAL_COUNT              (13 + 2 * AJ_MAX_INNER_LOOPS)
 
 typedef struct {
-    uint32_t insns[AJ_MAX_INSNS];
-    int      len;
-    int      err;
-    int      bc_label[AJ_MAX_BC_LEN + 1];
-    int      sp_label[LBL_SPECIAL_COUNT];
-    AJPatch  patches[AJ_MAX_PATCHES];
-    int      npatches;
+    int insn_idx;
+    int lit_idx;
+    int dt;
+} AJLitPatch;
+
+typedef struct {
+    uint32_t   insns[AJ_MAX_INSNS];
+    int        len;
+    int        err;
+    int        bc_label[AJ_MAX_BC_LEN + 1];
+    int        sp_label[LBL_SPECIAL_COUNT];
+    AJPatch    patches[AJ_MAX_PATCHES];
+    int        npatches;
+    uint64_t   lits[AJ_MAX_LITS];
+    int        nlits;
+    AJLitPatch lit_patches[AJ_MAX_PATCHES];
+    int        nlit_patches;
 } Arm64Asm;
 
 static inline void
@@ -585,6 +733,8 @@ a_init(Arm64Asm *a)
     a->len = 0;
     a->err = 0;
     a->npatches = 0;
+    a->nlits = 0;
+    a->nlit_patches = 0;
     for (int i = 0; i <= AJ_MAX_BC_LEN; i++) a->bc_label[i] = -1;
     for (int i = 0; i < LBL_SPECIAL_COUNT; i++) a->sp_label[i] = -1;
 }
@@ -672,6 +822,7 @@ static inline void a_skip_end_cbnz(Arm64Asm *a, int pos, int rt) {
 }
 
 static inline void a_ret(Arm64Asm *a) { a_emit(a, 0xD65F03C0U); }
+static inline void a_blr(Arm64Asm *a, int rn) { a_emit(a, 0xD63F0000U | ((uint32_t)rn << 5)); }
 
 /* 64-bit integer ALU */
 static inline void a_mov(Arm64Asm *a, int rd, int rm) {
@@ -705,9 +856,36 @@ static inline void a_csel(Arm64Asm *a, int rd, int rn, int rm, int cc)  { a_emit
 static inline void a_csneg(Arm64Asm *a, int rd, int rn, int rm, int cc) { a_emit(a, 0xDA800400U | ((uint32_t)rm << 16) | ((uint32_t)cc << 12) | ((uint32_t)rn << 5) | (uint32_t)rd); }
 static inline void a_sxtw(Arm64Asm *a, int rd, int rn)              { a_emit(a, 0x93407C00U | ((uint32_t)rn << 5) | (uint32_t)rd); }
 static inline void a_lsr_imm(Arm64Asm *a, int rd, int rn, uint32_t sh)  { a_emit(a, 0xD340FC00U | ((sh & 63U) << 16) | ((uint32_t)rn << 5) | (uint32_t)rd); }
+static inline void a_asr_imm(Arm64Asm *a, int rd, int rn, uint32_t sh)  { a_emit(a, 0x9340FC00U | ((sh & 63U) << 16) | ((uint32_t)rn << 5) | (uint32_t)rd); }
+static inline void a_lsl_imm(Arm64Asm *a, int rd, int rn, uint32_t sh)  {
+    if (sh == 0) { a_mov(a, rd, rn); return; }
+    uint32_t immr = (64U - sh) & 63U;
+    uint32_t imms = (63U - sh) & 63U;
+    a_emit(a, 0xD3400000U | (immr << 16) | (imms << 10) | ((uint32_t)rn << 5) | (uint32_t)rd);
+}
 static inline void a_add_lsl(Arm64Asm *a, int rd, int rn, int rm, uint32_t sh) { a_emit(a, 0x8B000000U | ((uint32_t)rm << 16) | ((sh & 63U) << 10) | ((uint32_t)rn << 5) | (uint32_t)rd); }
-static inline void a_and_imm3(Arm64Asm *a, int rd, int rn)          { /* AND Xd, Xn, #3 (N=1, immr=0, imms=1) */ a_emit(a, 0x92400400U | ((uint32_t)rn << 5) | (uint32_t)rd); }
-static inline void a_and_imm0x7ff(Arm64Asm *a, int rd, int rn)      { /* AND Xd, Xn, #0x7ff (N=1, immr=0, imms=10) */ a_emit(a, 0x92402800U | ((uint32_t)rn << 5) | (uint32_t)rd); }
+static inline void a_eor_asr(Arm64Asm *a, int rd, int rn, int rm, uint32_t sh) { a_emit(a, 0xCA800000U | ((uint32_t)rm << 16) | ((sh & 63U) << 10) | ((uint32_t)rn << 5) | (uint32_t)rd); }
+static inline void a_and_lowbits(Arm64Asm *a, int rd, int rn, uint32_t nbits) {
+    /* AND Xd, Xn, #((1ULL << nbits) - 1) for 1 <= nbits <= 63 (N=1, immr=0, imms=nbits-1) */
+    a_emit(a, 0x92400000U | (((nbits - 1U) & 63U) << 10) | ((uint32_t)rn << 5) | (uint32_t)rd);
+}
+static inline void a_and_imm3(Arm64Asm *a, int rd, int rn)          { a_and_lowbits(a, rd, rn, 2); }
+static inline void a_and_imm0x7ff(Arm64Asm *a, int rd, int rn)      { a_and_lowbits(a, rd, rn, 11); }
+
+static inline int
+aj_is_lowbits_mask(int64_t val, uint32_t *nbits_out)
+{
+    if (val <= 0) return 0;
+    uint64_t u = (uint64_t)val;
+    if ((u & (u + 1ULL)) != 0ULL) return 0;
+    uint32_t k = 0;
+    while (u != 0ULL) { u >>= 1; k++; }
+    if (k >= 1U && k <= 63U) {
+        *nbits_out = k;
+        return 1;
+    }
+    return 0;
+}
 
 static void
 a_mov_imm64(Arm64Asm *a, int rd, int64_t val)
@@ -768,9 +946,69 @@ a_mov_f64(Arm64Asm *a, int dd, double val)
 {
     uint64_t bits;
     memcpy(&bits, &val, sizeof(bits));
+    /* +0.0 -> 1-insn FMOV Dd, XZR */
+    if (bits == 0ULL) {
+        a_fmov_dx(a, dd, X_XZR);
+        return;
+    }
+    /* ARM64 8-bit IEEE-754 FP immediate (FMOV Dd, #imm8) -> 1 insn! */
+    uint64_t low48 = bits & ((1ULL << 48) - 1ULL);
+    uint32_t exp11 = (uint32_t)((bits >> 52) & 0x7FFU);
+    if (low48 == 0ULL && exp11 >= 1020U && exp11 <= 1027U) {
+        uint32_t sign = (uint32_t)(bits >> 63) & 1U;
+        uint32_t b    = (exp11 < 1024U) ? 1U : 0U;
+        uint32_t cd   = exp11 & 3U;
+        uint32_t efgh = (uint32_t)((bits >> 48) & 0xFU);
+        uint32_t imm8 = (sign << 7) | (b << 6) | (cd << 4) | efgh;
+        a_emit(a, 0x1E601000U | (imm8 << 13) | (uint32_t)dd);
+        return;
+    }
+    /* PC-relative literal pool (LDR Dd, literal) -> 1 insn, zero GPR clobber while pool has room;
+     * falls back to mov_imm64 + fmov_dx via X_TMP0 only if the 64-entry pool is full. */
+    int lidx = -1;
+    for (int i = 0; i < a->nlits; i++) {
+        if (a->lits[i] == bits) {
+            lidx = i;
+            break;
+        }
+    }
+    if (lidx < 0 && a->nlits < AJ_MAX_LITS) {
+        lidx = a->nlits++;
+        a->lits[lidx] = bits;
+    }
+    if (lidx >= 0 && a->nlit_patches < AJ_MAX_PATCHES && !a->err &&
+        a->len >= 0 && a->len < AJ_MAX_INSNS)
+    {
+        a->lit_patches[a->nlit_patches++] = (AJLitPatch){ a->len, lidx, dd };
+        a_emit(a, 0xD503201FU); /* patched to LDR Dd, literal */
+        return;
+    }
     a_mov_imm64(a, X_TMP0, (int64_t)bits);
     a_fmov_dx(a, dd, X_TMP0);
 }
+
+/* ARM64 Advanced SIMD (NEON) 128-bit load/store & bit-exact IEEE-754 vector ops.
+ * NOTE: NEVER clobber V8..V15 (callee-saved d8..d15)! Use V0..V7 and V16..V31 only. */
+static inline void a_ldr_q(Arm64Asm *a, int qt, int rn, size_t off)       { a_emit(a, 0x3DC00000U | (((uint32_t)(off >> 4) & 0xFFFU) << 10) | ((uint32_t)rn << 5) | (uint32_t)qt); }
+static inline void a_str_q(Arm64Asm *a, int qt, int rn, size_t off)       { a_emit(a, 0x3D800000U | (((uint32_t)(off >> 4) & 0xFFFU) << 10) | ((uint32_t)rn << 5) | (uint32_t)qt); }
+static inline void a_ldp_q_off(Arm64Asm *a, int q1, int q2, int rn, int off)  { a_emit(a, 0xAD400000U | (((uint32_t)(off >> 4) & 0x7FU) << 15) | ((uint32_t)q2 << 10) | ((uint32_t)rn << 5) | (uint32_t)q1); }
+static inline void a_stp_q_off(Arm64Asm *a, int q1, int q2, int rn, int off)  { a_emit(a, 0xAD000000U | (((uint32_t)(off >> 4) & 0x7FU) << 15) | ((uint32_t)q2 << 10) | ((uint32_t)rn << 5) | (uint32_t)q1); }
+static inline void a_ldp_q_post(Arm64Asm *a, int q1, int q2, int rn, int off) { a_emit(a, 0xACC00000U | (((uint32_t)(off >> 4) & 0x7FU) << 15) | ((uint32_t)q2 << 10) | ((uint32_t)rn << 5) | (uint32_t)q1); }
+static inline void a_dup_2d_lane0(Arm64Asm *a, int vd, int vn)            { a_emit(a, 0x4E080400U | ((uint32_t)vn << 5) | (uint32_t)vd); }
+static inline void a_dup_d_lane1(Arm64Asm *a, int dd, int vn)             { a_emit(a, 0x5E180400U | ((uint32_t)vn << 5) | (uint32_t)dd); }
+static inline void a_fmul_2d(Arm64Asm *a, int vd, int vn, int vm)         { a_emit(a, 0x6E60DC00U | ((uint32_t)vm << 16) | ((uint32_t)vn << 5) | (uint32_t)vd); }
+static inline void a_fadd_2d(Arm64Asm *a, int vd, int vn, int vm)         { a_emit(a, 0x4E60D400U | ((uint32_t)vm << 16) | ((uint32_t)vn << 5) | (uint32_t)vd); }
+static inline void a_fsub_2d(Arm64Asm *a, int vd, int vn, int vm)         { a_emit(a, 0x4EE0D400U | ((uint32_t)vm << 16) | ((uint32_t)vn << 5) | (uint32_t)vd); }
+static inline void a_fdiv_2d(Arm64Asm *a, int vd, int vn, int vm)         { a_emit(a, 0x6E60FC00U | ((uint32_t)vm << 16) | ((uint32_t)vn << 5) | (uint32_t)vd); }
+static inline void a_fsqrt_2d(Arm64Asm *a, int vd, int vn)                { a_emit(a, 0x6EE1F800U | ((uint32_t)vn << 5) | (uint32_t)vd); }
+static inline void a_fcvtl_2d(Arm64Asm *a, int vd, int vn)                { a_emit(a, 0x0E617800U | ((uint32_t)vn << 5) | (uint32_t)vd); }
+static inline void a_fcvtl2_2d(Arm64Asm *a, int vd, int vn)               { a_emit(a, 0x4E617800U | ((uint32_t)vn << 5) | (uint32_t)vd); }
+static inline void a_fcvtn_2s(Arm64Asm *a, int vd, int vn)                { a_emit(a, 0x0E616800U | ((uint32_t)vn << 5) | (uint32_t)vd); }
+static inline void a_fcvtn2_4s(Arm64Asm *a, int vd, int vn)               { a_emit(a, 0x4E616800U | ((uint32_t)vn << 5) | (uint32_t)vd); }
+static inline void a_fcmlt0_2d(Arm64Asm *a, int vd, int vn)               { a_emit(a, 0x4EE0E800U | ((uint32_t)vn << 5) | (uint32_t)vd); }
+static inline void a_fcmeq0_2d(Arm64Asm *a, int vd, int vn)               { a_emit(a, 0x4EE0D800U | ((uint32_t)vn << 5) | (uint32_t)vd); }
+static inline void a_orr_16b(Arm64Asm *a, int vd, int vn, int vm)         { a_emit(a, 0x4EA01C00U | ((uint32_t)vm << 16) | ((uint32_t)vn << 5) | (uint32_t)vd); }
+static inline void a_umaxp_4s(Arm64Asm *a, int vd, int vn, int vm)        { a_emit(a, 0x6EA0A400U | ((uint32_t)vm << 16) | ((uint32_t)vn << 5) | (uint32_t)vd); }
 
 /* Load / Store */
 static inline void a_ldr(Arm64Asm *a, int rt, int rn, size_t off)   { a_emit(a, 0xF9400000U | ((uint32_t)(off >> 3) << 10) | ((uint32_t)rn << 5) | (uint32_t)rt); }
@@ -838,7 +1076,33 @@ a_finalize_patches(Arm64Asm *a)
             break;
         }
     }
-    return 0;
+    if (a->nlits > 0) {
+        /* Append 8-byte aligned double literal pool & patch PC-relative LDR Dt */
+        if ((a->len & 1) != 0) {
+            a_emit(a, 0xD503201FU);
+        }
+        int lit_pos[AJ_MAX_LITS];
+        for (int i = 0; i < a->nlits; i++) {
+            lit_pos[i] = a->len;
+            a_emit(a, (uint32_t)(a->lits[i] & 0xFFFFFFFFULL));
+            a_emit(a, (uint32_t)(a->lits[i] >> 32));
+        }
+        if (a->err) {
+            return -1;
+        }
+        for (int i = 0; i < a->nlit_patches; i++) {
+            AJLitPatch lp = a->lit_patches[i];
+            if (lp.insn_idx < 0 || lp.insn_idx >= a->len ||
+                lp.lit_idx < 0 || lp.lit_idx >= a->nlits)
+            {
+                return -1;
+            }
+            int rel = lit_pos[lp.lit_idx] - lp.insn_idx;
+            if (rel < -(1 << 18) || rel >= (1 << 18)) return -1;
+            a->insns[lp.insn_idx] = 0x5C000000U | (((uint32_t)rel & 0x7FFFFU) << 5) | (uint32_t)lp.dt;
+        }
+    }
+    return a->err ? -1 : 0;
 }
 
 /* =========================================================================
@@ -1032,10 +1296,85 @@ a_store_slot(Arm64Asm *a, const AngeloJitCode *jc, int sidx, int src_reg)
     }
 }
 
-/* Emit exact int64 binary op (dst = lhs op rhs); branches to deopt_lbl on overflow/div0/negshift. */
+/* Emit exact int64 binary op (dst = lhs op rhs), exploiting compile-time constants when available. */
 static int
-a_emit_int_binop(Arm64Asm *a, int base_op, int dst, int lhs, int rhs, int deopt_lbl)
+a_emit_int_binop_ex(Arm64Asm *a, int base_op, int dst, int lhs, int rhs,
+                    int rhs_is_const, int64_t rhs_const, int deopt_lbl)
 {
+    if (rhs_is_const) {
+        switch (base_op) {
+        case NB_ADD:
+            if (rhs_const > 0 && rhs_const < 4096) {
+                a_adds_imm(a, dst, lhs, (uint32_t)rhs_const);
+                a_bcond(a, CC_VS, deopt_lbl);
+                return 1;
+            }
+            if (rhs_const < 0 && rhs_const > -4096) {
+                a_subs_imm(a, dst, lhs, (uint32_t)(-rhs_const));
+                a_bcond(a, CC_VS, deopt_lbl);
+                return 1;
+            }
+            break;
+        case NB_SUBTRACT:
+            if (rhs_const > 0 && rhs_const < 4096) {
+                a_subs_imm(a, dst, lhs, (uint32_t)rhs_const);
+                a_bcond(a, CC_VS, deopt_lbl);
+                return 1;
+            }
+            if (rhs_const < 0 && rhs_const > -4096) {
+                a_adds_imm(a, dst, lhs, (uint32_t)(-rhs_const));
+                a_bcond(a, CC_VS, deopt_lbl);
+                return 1;
+            }
+            break;
+        case NB_MULTIPLY:
+            if (rhs_const == 2) {
+                a_adds(a, dst, lhs, lhs);
+                a_bcond(a, CC_VS, deopt_lbl);
+                return 1;
+            }
+            if (rhs_const == 3) {
+                a_adds(a, X_TMP0, lhs, lhs);
+                a_bcond(a, CC_VS, deopt_lbl);
+                a_adds(a, dst, X_TMP0, lhs);
+                a_bcond(a, CC_VS, deopt_lbl);
+                return 1;
+            }
+            break;
+        case NB_RSHIFT:
+            if (rhs_const >= 0) {
+                uint32_t sh = (rhs_const >= 63) ? 63U : (uint32_t)rhs_const;
+                a_asr_imm(a, dst, lhs, sh);
+                return 1;
+            }
+            break;
+        case NB_LSHIFT:
+            if (rhs_const == 0) {
+                a_mov(a, dst, lhs);
+                return 1;
+            }
+            if (rhs_const > 0 && rhs_const < 63) {
+                uint32_t sh = (uint32_t)rhs_const;
+                a_lsl_imm(a, X_TMP0, lhs, sh);
+                a_asr_imm(a, X_TMP1, X_TMP0, sh);
+                a_cmp(a, X_TMP1, lhs);
+                a_bcond(a, CC_NE, deopt_lbl);
+                a_mov(a, dst, X_TMP0);
+                return 1;
+            }
+            break;
+        case NB_AND: {
+            uint32_t nb = 0;
+            if (aj_is_lowbits_mask(rhs_const, &nb)) {
+                a_and_lowbits(a, dst, lhs, nb);
+                return 1;
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
     switch (base_op) {
     case NB_ADD:
         a_adds(a, dst, lhs, rhs);
@@ -1398,6 +1737,400 @@ aj_probe_buffer_info(PyThreadState *tstate, PyObject *obj, uint8_t *fmt_out, Py_
     return 1;
 }
 
+/* Pure-C, zero-GC, zero-Python-callback LIST_APPEND helpers for PEP 709 list comprehensions.
+ * On OOM (box allocation or list_resize), leaves `list` untouched, clears MemoryError,
+ * and returns -1 so the JIT rolls back the failing iteration and lets CPython re-run it
+ * and raise MemoryError cleanly with PEP 709 ExceptionTable local-variable restoration! */
+static int64_t
+aj_list_append_f64(PyListObject *list, double val)
+{
+    if (__builtin_expect(Py_SIZE(list) >= PY_SSIZE_T_MAX - 1, 0)) {
+        return -1;
+    }
+    PyObject *o = PyFloat_FromDouble(val);
+    if (__builtin_expect(o == NULL, 0)) {
+        PyErr_Clear();
+        return -1;
+    }
+    if (__builtin_expect(_PyList_AppendTakeRef(list, o) < 0, 0)) {
+        /* _PyList_AppendTakeRef already Py_DECREF'd o on resize failure */
+        PyErr_Clear();
+        return -1;
+    }
+    return 0;
+}
+
+static int64_t
+aj_list_append_i64(PyListObject *list, int64_t val)
+{
+    if (__builtin_expect(Py_SIZE(list) >= PY_SSIZE_T_MAX - 1, 0)) {
+        return -1;
+    }
+    PyObject *o = aj_box_i64(val);
+    if (__builtin_expect(o == NULL, 0)) {
+        PyErr_Clear();
+        return -1;
+    }
+    if (__builtin_expect(_PyList_AppendTakeRef(list, o) < 0, 0)) {
+        PyErr_Clear();
+        return -1;
+    }
+    return 0;
+}
+
+static int64_t
+aj_list_append_bool(PyListObject *list, int64_t val)
+{
+    if (__builtin_expect(Py_SIZE(list) >= PY_SSIZE_T_MAX - 1, 0)) {
+        return -1;
+    }
+    PyObject *o = PyBool_FromLong((long)(val != 0));
+    if (__builtin_expect(_PyList_AppendTakeRef(list, o) < 0, 0)) {
+        PyErr_Clear();
+        return -1;
+    }
+    return 0;
+}
+
+/* Verify exact stdlib array.arrayiterator (unfakeable via sys.modules["array"] + ht_module). */
+static int
+aj_is_supported_array_iter(PyThreadState *tstate, PyObject *it,
+                           PyTypeObject *verified_tp, uint32_t verified_tp_ver)
+{
+    if (it == NULL) return 0;
+    PyTypeObject *tp = Py_TYPE(it);
+    if (verified_tp != NULL && verified_tp_ver != 0 &&
+        tp == verified_tp && tp->tp_version_tag == verified_tp_ver)
+    {
+        return 1;
+    }
+    if (tp->tp_basicsize != (Py_ssize_t)sizeof(AJArrayIterObject) ||
+        tp->tp_base != &PyBaseObject_Type ||
+        (tp->tp_flags & (Py_TPFLAGS_IMMUTABLETYPE | Py_TPFLAGS_HEAPTYPE |
+                         Py_TPFLAGS_DISALLOW_INSTANTIATION)) !=
+            (Py_TPFLAGS_IMMUTABLETYPE | Py_TPFLAGS_HEAPTYPE |
+             Py_TPFLAGS_DISALLOW_INSTANTIATION) ||
+        tp->tp_name == NULL || strcmp(tp->tp_name, "array.arrayiterator") != 0)
+    {
+        return 0;
+    }
+    PyObject *arr_mod = aj_dict_lookup_ascii(tstate->interp->imports.modules, "array");
+    if (arr_mod != NULL && PyModule_CheckExact(arr_mod) &&
+        ((PyHeapTypeObject *)tp)->ht_module == arr_mod)
+    {
+        PyModuleObject *m = (PyModuleObject *)arr_mod;
+        if (m->md_def != NULL && m->md_def->m_name != NULL &&
+            strcmp(m->md_def->m_name, "array") == 0)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Compile-time probe of an underlying sequence iterator (for SEQBUF / ENUMERATE / ZIP2). */
+static int
+aj_probe_seq_iter(PyThreadState *tstate, PyObject *it, int allow_range,
+                  uint8_t *sit_kind_out, uint8_t *buf_fmt_out, uint8_t *elem_type_out,
+                  PyTypeObject **iter_tp_out, uint32_t *iter_tp_ver_out,
+                  PyTypeObject **ao_tp_out, uint32_t *ao_tp_ver_out)
+{
+    if (it == NULL) return 0;
+    *sit_kind_out = AJ_SIT_NONE;
+    *buf_fmt_out = AJ_BUF_NONE;
+    *elem_type_out = AJ_T_UNDEF;
+    *iter_tp_out = NULL;
+    *iter_tp_ver_out = 0;
+    *ao_tp_out = NULL;
+    *ao_tp_ver_out = 0;
+
+    PyTypeObject *tp = Py_TYPE(it);
+    if (allow_range && tp == &PyRangeIter_Type) {
+        _PyRangeIterObject *rit = (_PyRangeIterObject *)it;
+        if (rit->len <= 0) return 0;
+        *sit_kind_out = AJ_SIT_RANGE;
+        *elem_type_out = AJ_T_INT;
+        return 1;
+    }
+    if (tp == &PyListIter_Type) {
+        _PyListIterObject *lit = (_PyListIterObject *)it;
+        if (lit->it_seq == NULL || !PyList_CheckExact(lit->it_seq)) return 0;
+        Py_ssize_t sz = PyList_GET_SIZE(lit->it_seq);
+        if (lit->it_index < 0 || lit->it_index >= sz) return 0;
+        PyObject *e = PyList_GET_ITEM(lit->it_seq, lit->it_index);
+        if (PyFloat_CheckExact(e)) *elem_type_out = AJ_T_FLOAT;
+        else if (PyLong_CheckExact(e)) *elem_type_out = AJ_T_INT;
+        else return 0;
+        *sit_kind_out = AJ_SIT_LIST;
+        return 1;
+    }
+    if (tp == &PyTupleIter_Type) {
+        _PyTupleIterObject *tit = (_PyTupleIterObject *)it;
+        if (tit->it_seq == NULL || !PyTuple_CheckExact(tit->it_seq)) return 0;
+        Py_ssize_t sz = PyTuple_GET_SIZE(tit->it_seq);
+        if (tit->it_index < 0 || tit->it_index >= sz) return 0;
+        PyObject *e = PyTuple_GET_ITEM(tit->it_seq, tit->it_index);
+        if (PyFloat_CheckExact(e)) *elem_type_out = AJ_T_FLOAT;
+        else if (PyLong_CheckExact(e)) *elem_type_out = AJ_T_INT;
+        else return 0;
+        *sit_kind_out = AJ_SIT_TUPLE;
+        return 1;
+    }
+    if (tp == &PyBytesIter_Type &&
+        tp->tp_basicsize == (Py_ssize_t)sizeof(AJBytesOrBAIterObject))
+    {
+        AJBytesOrBAIterObject *bit = (AJBytesOrBAIterObject *)it;
+        if (bit->it_seq == NULL || !PyBytes_CheckExact(bit->it_seq)) return 0;
+        Py_ssize_t sz = PyBytes_GET_SIZE(bit->it_seq);
+        if (bit->it_index < 0 || bit->it_index >= sz) return 0;
+        *sit_kind_out = AJ_SIT_BYTES;
+        *buf_fmt_out = AJ_BUF_U8;
+        *elem_type_out = AJ_T_INT;
+        return 1;
+    }
+    if (tp == &PyByteArrayIter_Type &&
+        tp->tp_basicsize == (Py_ssize_t)sizeof(AJBytesOrBAIterObject))
+    {
+        AJBytesOrBAIterObject *bait = (AJBytesOrBAIterObject *)it;
+        if (bait->it_seq == NULL || !PyByteArray_CheckExact(bait->it_seq)) return 0;
+        Py_ssize_t sz = PyByteArray_GET_SIZE(bait->it_seq);
+        if (bait->it_index < 0 || bait->it_index >= sz) return 0;
+        *sit_kind_out = AJ_SIT_BYTEARRAY;
+        *buf_fmt_out = AJ_BUF_U8;
+        *elem_type_out = AJ_T_INT;
+        return 1;
+    }
+    if (aj_is_supported_array_iter(tstate, it, NULL, 0)) {
+        AJArrayIterObject *ait = (AJArrayIterObject *)it;
+        if (ait->ao == NULL) return 0;
+        uint8_t bfmt = AJ_BUF_NONE;
+        Py_ssize_t sz = 0;
+        if (!aj_probe_buffer_info(tstate, ait->ao, &bfmt, &sz)) return 0;
+        if (ait->index < 0 || ait->index >= sz) return 0;
+        *sit_kind_out = AJ_SIT_ARRAY;
+        *buf_fmt_out = bfmt;
+        *elem_type_out = aj_buf_elem_type(bfmt);
+        *iter_tp_out = tp;
+        *iter_tp_ver_out = tp->tp_version_tag;
+        *ao_tp_out = Py_TYPE(ait->ao);
+        *ao_tp_ver_out = Py_TYPE(ait->ao)->tp_version_tag;
+        return 1;
+    }
+    return 0;
+}
+
+typedef struct {
+    int64_t   start; /* index for non-range; rit->start for range */
+    int64_t   step;  /* rit->step for range */
+    int64_t   rem;   /* remaining element count (> 0) */
+    void     *ptr;   /* ob_item / buf for non-range */
+    PyObject *seq;   /* underlying sequence object (for LIST_APPEND alias check) */
+} AJSeqIterInfo;
+
+/* Runtime acquire of a sequence iterator.
+ * Returns: 1 = ok, 0 = exhausted (bail_no_miss), -1 = type/guard mismatch (guard_miss). */
+static int
+aj_acquire_seq_iter(PyThreadState *tstate, PyObject *it,
+                    uint8_t sit_kind, uint8_t buf_fmt,
+                    PyTypeObject *verified_iter_tp, uint32_t verified_iter_ver,
+                    PyTypeObject *verified_ao_tp, uint32_t verified_ao_ver,
+                    Py_buffer *view_out, int *view_acq_out, AJSeqIterInfo *out)
+{
+    if (it == NULL) return -1;
+    memset(out, 0, sizeof(*out));
+    PyTypeObject *tp = Py_TYPE(it);
+
+    switch (sit_kind) {
+    case AJ_SIT_RANGE: {
+        if (tp != &PyRangeIter_Type) return -1;
+        _PyRangeIterObject *rit = (_PyRangeIterObject *)it;
+        if (rit->len <= 0) return 0;
+        out->start = (int64_t)rit->start;
+        out->step  = (int64_t)rit->step;
+        out->rem   = (int64_t)rit->len;
+        return 1;
+    }
+    case AJ_SIT_LIST: {
+        if (tp != &PyListIter_Type) return -1;
+        _PyListIterObject *lit = (_PyListIterObject *)it;
+        if (lit->it_seq == NULL) return 0; /* already exhausted */
+        if (!PyList_CheckExact(lit->it_seq)) return -1;
+        Py_ssize_t len = PyList_GET_SIZE(lit->it_seq);
+        if (lit->it_index < 0 || lit->it_index >= len) return 0;
+        out->start = (int64_t)lit->it_index;
+        out->rem   = (int64_t)(len - lit->it_index);
+        out->ptr   = (void *)lit->it_seq->ob_item;
+        out->seq   = (PyObject *)lit->it_seq;
+        return 1;
+    }
+    case AJ_SIT_TUPLE: {
+        if (tp != &PyTupleIter_Type) return -1;
+        _PyTupleIterObject *tit = (_PyTupleIterObject *)it;
+        if (tit->it_seq == NULL) return 0; /* already exhausted */
+        if (!PyTuple_CheckExact(tit->it_seq)) return -1;
+        Py_ssize_t len = PyTuple_GET_SIZE(tit->it_seq);
+        if (tit->it_index < 0 || tit->it_index >= len) return 0;
+        out->start = (int64_t)tit->it_index;
+        out->rem   = (int64_t)(len - tit->it_index);
+        out->ptr   = (void *)tit->it_seq->ob_item;
+        out->seq   = (PyObject *)tit->it_seq;
+        return 1;
+    }
+    case AJ_SIT_BYTES: {
+        if (tp != &PyBytesIter_Type ||
+            tp->tp_basicsize != (Py_ssize_t)sizeof(AJBytesOrBAIterObject))
+            return -1;
+        AJBytesOrBAIterObject *bit = (AJBytesOrBAIterObject *)it;
+        if (bit->it_seq == NULL) return 0; /* already exhausted */
+        if (!PyBytes_CheckExact(bit->it_seq)) return -1;
+        Py_ssize_t len = PyBytes_GET_SIZE(bit->it_seq);
+        if (bit->it_index < 0 || bit->it_index >= len) return 0;
+        out->start = (int64_t)bit->it_index;
+        out->rem   = (int64_t)(len - bit->it_index);
+        out->ptr   = (void *)PyBytes_AS_STRING(bit->it_seq);
+        out->seq   = bit->it_seq;
+        return 1;
+    }
+    case AJ_SIT_BYTEARRAY: {
+        if (tp != &PyByteArrayIter_Type ||
+            tp->tp_basicsize != (Py_ssize_t)sizeof(AJBytesOrBAIterObject))
+            return -1;
+        AJBytesOrBAIterObject *bait = (AJBytesOrBAIterObject *)it;
+        if (bait->it_seq == NULL) return 0; /* already exhausted */
+        if (!PyByteArray_CheckExact(bait->it_seq)) return -1;
+        uint8_t got_fmt = AJ_BUF_NONE;
+        if (!aj_acquire_buffer(tstate, bait->it_seq, &PyByteArray_Type,
+                               PyByteArray_Type.tp_version_tag, 0, view_out, &got_fmt))
+            return -1;
+        *view_acq_out = 1;
+        if (got_fmt != AJ_BUF_U8) return -1;
+        Py_ssize_t len = view_out->shape[0];
+        if (bait->it_index < 0 || bait->it_index >= len) return 0;
+        out->start = (int64_t)bait->it_index;
+        out->rem   = (int64_t)(len - bait->it_index);
+        out->ptr   = view_out->buf;
+        out->seq   = bait->it_seq;
+        return 1;
+    }
+    case AJ_SIT_ARRAY: {
+        if (!aj_is_supported_array_iter(tstate, it, verified_iter_tp, verified_iter_ver))
+            return -1;
+        AJArrayIterObject *ait = (AJArrayIterObject *)it;
+        if (ait->ao == NULL) return 0;
+        uint8_t got_fmt = AJ_BUF_NONE;
+        if (!aj_acquire_buffer(tstate, ait->ao, verified_ao_tp, verified_ao_ver,
+                               0, view_out, &got_fmt))
+            return -1;
+        *view_acq_out = 1;
+        if (got_fmt != buf_fmt) return -1;
+        Py_ssize_t len = view_out->shape[0];
+        if (ait->index < 0 || ait->index >= len) return 0;
+        out->start = (int64_t)ait->index;
+        out->rem   = (int64_t)(len - ait->index);
+        out->ptr   = view_out->buf;
+        out->seq   = ait->ao;
+        return 1;
+    }
+    default:
+        return -1;
+    }
+}
+
+static inline void
+aj_advance_seq_iter(PyObject *it, uint8_t sit_kind, int64_t consumed)
+{
+    if (consumed <= 0) return;
+    switch (sit_kind) {
+    case AJ_SIT_RANGE: {
+        _PyRangeIterObject *rit = (_PyRangeIterObject *)it;
+        rit->start = (long)((__int128)rit->start + (__int128)consumed * (__int128)rit->step);
+        rit->len  -= (long)consumed;
+        break;
+    }
+    case AJ_SIT_LIST:
+        ((_PyListIterObject *)it)->it_index += (Py_ssize_t)consumed;
+        break;
+    case AJ_SIT_TUPLE:
+        ((_PyTupleIterObject *)it)->it_index += (Py_ssize_t)consumed;
+        break;
+    case AJ_SIT_BYTES:
+    case AJ_SIT_BYTEARRAY:
+        ((AJBytesOrBAIterObject *)it)->it_index += (Py_ssize_t)consumed;
+        break;
+    case AJ_SIT_ARRAY:
+        ((AJArrayIterObject *)it)->index += (Py_ssize_t)consumed;
+        break;
+    default:
+        break;
+    }
+}
+
+/* Emit load/unbox of element from sequence iterator `slot` (0 = X_RSTA/X_RSTP, 1 = ctx.iter1_*)
+ * into `dst_reg`. Clobbers ONLY X_TMP0..X_TMP4 and writes ONLY `dst_reg`. */
+static void
+a_emit_seq_iter_load(Arm64Asm *a, const AngeloJitCode *jc, int slot,
+                     uint8_t sit_kind, uint8_t buf_fmt, uint8_t elem_type,
+                     int dst_reg, int deopt_lbl)
+{
+    int base_reg, idx_reg;
+    if (slot == 0) {
+        if (sit_kind == AJ_SIT_RANGE) {
+            a_mov(a, dst_reg, X_RSTA);
+            return;
+        }
+        base_reg = X_RSTP;
+        idx_reg = X_RSTA;
+    }
+    else {
+        if (sit_kind == AJ_SIT_RANGE) {
+            a_ldr(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, iter0_orig_len));
+            a_sub(a, X_TMP0, X_TMP0, X_RLEN);
+            a_ldr(a, X_TMP1, X_CTX, offsetof(AngeloJitCtx, iter1_step));
+            a_mul(a, X_TMP0, X_TMP0, X_TMP1);
+            a_ldr(a, X_TMP1, X_CTX, offsetof(AngeloJitCtx, iter1_start));
+            a_add(a, dst_reg, X_TMP1, X_TMP0);
+            return;
+        }
+        a_ldr(a, X_TMP4, X_CTX, offsetof(AngeloJitCtx, iter1_idx_end));
+        a_sub(a, X_TMP4, X_TMP4, X_RLEN);
+        a_ldr(a, X_TMP1, X_CTX, offsetof(AngeloJitCtx, iter1_ptr));
+        base_reg = X_TMP1;
+        idx_reg = X_TMP4;
+    }
+
+    if (sit_kind == AJ_SIT_LIST || sit_kind == AJ_SIT_TUPLE) {
+        a_ldr_idx8(a, X_TMP0, base_reg, idx_reg);
+        int hreg = (elem_type == AJ_T_FLOAT) ? jc->hoist_pyfloat_reg : jc->hoist_pylong_reg;
+        a_emit_unbox_obj_ex(a, X_TMP0, elem_type == AJ_T_FLOAT, dst_reg, hreg, deopt_lbl);
+        return;
+    }
+
+    /* Raw typed buffer (BYTES / BYTEARRAY / ARRAY) */
+    switch (buf_fmt) {
+    case AJ_BUF_F64:
+        a_ldr_d_idx8(a, dst_reg, base_reg, idx_reg);
+        break;
+    case AJ_BUF_F32:
+        a_ldr_s_idx4(a, dst_reg, base_reg, idx_reg);
+        a_fcvt_ds(a, dst_reg, dst_reg);
+        break;
+    case AJ_BUF_I64:
+        a_ldr_idx8(a, dst_reg, base_reg, idx_reg);
+        break;
+    case AJ_BUF_I32:
+        a_ldrsw_idx4(a, dst_reg, base_reg, idx_reg);
+        break;
+    case AJ_BUF_U8:
+        a_ldrb_idx(a, dst_reg, base_reg, idx_reg);
+        break;
+    case AJ_BUF_I8:
+        a_ldrsb_idx(a, dst_reg, base_reg, idx_reg);
+        break;
+    default:
+        break;
+    }
+}
+
 /* Classify exact genuine builtin or stdlib math C function (unfakeable). */
 static uint8_t
 aj_classify_intrinsic(PyThreadState *tstate, PyObject *obj)
@@ -1405,6 +2138,12 @@ aj_classify_intrinsic(PyThreadState *tstate, PyObject *obj)
     if (obj == NULL) return AJ_INT_NONE;
     if (obj == (PyObject *)&PyRange_Type) {
         return AJ_INT_RANGE;
+    }
+    if (obj == (PyObject *)&PyFloat_Type) {
+        return AJ_INT_FLOAT;
+    }
+    if (obj == (PyObject *)&PyLong_Type) {
+        return AJ_INT_INT;
     }
     if (obj == tstate->interp->callable_cache.len) {
         return AJ_INT_LEN;
@@ -1628,10 +2367,11 @@ a_emit_buf_store(Arm64Asm *a, const AngeloJitCode *jc, int cont_idx, int idx_reg
     }
 }
 
-/* Emit virtualized range(start, stop[, step]) into ctx->inner_{start,step,len}[depth].
+/* Emit virtualized range(start, stop[, step]) into ctx->inner_{start,step,len}[depth]
+ * (or directly into X_RSTA/X_RSTP/X_RLEN when use_regs != 0).
  * Guarantees step != 0, len in [0, INT64_MAX], and start + len * step in [INT64_MIN, INT64_MAX]. */
 static void
-a_emit_vrange_setup(Arm64Asm *a, int depth, int nargs, const int *arg_regs, int deopt_lbl)
+a_emit_vrange_setup(Arm64Asm *a, int depth, int use_regs, int nargs, const int *arg_regs, int deopt_lbl)
 {
     size_t off_sta = offsetof(AngeloJitCtx, inner_start) + (size_t)depth * 8U;
     size_t off_stp = offsetof(AngeloJitCtx, inner_step)  + (size_t)depth * 8U;
@@ -1704,18 +2444,26 @@ a_emit_vrange_setup(Arm64Asm *a, int depth, int nargs, const int *arg_regs, int 
 
         a_skip_end_b(a, sk_done);
     }
-    a_str(a, X_TMP0, X_CTX, off_sta);
-    a_str(a, X_TMP2, X_CTX, off_stp);
-    a_str(a, X_TMP3, X_CTX, off_len);
+    if (use_regs) {
+        a_mov(a, X_RSTA, X_TMP0);
+        a_mov(a, X_RSTP, X_TMP2);
+        a_mov(a, X_RLEN, X_TMP3);
+    }
+    else {
+        a_str(a, X_TMP0, X_CTX, off_sta);
+        a_str(a, X_TMP2, X_CTX, off_stp);
+        a_str(a, X_TMP3, X_CTX, off_len);
+    }
 }
 
-/* Emit loop-invariant BCE check at inner FOR_ITER_RANGE entry (after inner_* stored).
- * If range is empty (len <= 0), skips cleanly. If any BCE'd container is out of [0, len),
- * branches cleanly to LBL_INNER_HDR_DEOPT(lid) so CPython runs the inner loop natively. */
+/* Emit loop-invariant BCE check (both bare cont[iv] and affine cont[base + iv + off])
+ * at inner FOR_ITER_RANGE entry (after inner_* stored).
+ * If range is empty (len <= 0), skips cleanly. If any BCE'd container is out of [0, len)
+ * or overflows int64, branches cleanly to LBL_INNER_HDR_DEOPT(lid). */
 static void
-a_emit_inner_bce_guard(Arm64Asm *a, const AJInnerLoop *il, int lid)
+a_emit_inner_bce_guard(Arm64Asm *a, const AngeloJitCode *jc, const AJInnerLoop *il, int lid)
 {
-    if (il->bce_cont_mask == 0) return;
+    if (il->bce_cont_mask == 0 && il->n_affine_bce == 0) return;
     int d = il->depth;
     a_ldr(a, X_TMP3, X_CTX, offsetof(AngeloJitCtx, inner_len) + (size_t)d * 8U);
     a_cmp_imm(a, X_TMP3, 0);
@@ -1730,14 +2478,40 @@ a_emit_inner_bce_guard(Arm64Asm *a, const AJInnerLoop *il, int lid)
     a_cmp_imm(a, X_TMP2, 0);
     a_csel(a, X_TMP5, X_TMP0, X_TMP4, CC_GE);
     a_csel(a, X_TMP4, X_TMP4, X_TMP0, CC_GE);
-    /* Verify min_i >= 0 */
-    a_cmp_imm(a, X_TMP5, 0);
-    a_bcond(a, CC_LT, LBL_INNER_HDR_DEOPT(lid));
-    /* Verify max_i < cont_len[ci] for every BCE'd container */
-    for (int ci = 0; ci < AJ_MAX_CONTAINERS; ci++) {
-        if ((il->bce_cont_mask & (1U << ci)) == 0) continue;
-        a_ldr(a, X_TMP6, X_CTX, offsetof(AngeloJitCtx, cont_len) + (size_t)ci * 8U);
-        a_cmp(a, X_TMP4, X_TMP6);
+    if (il->bce_cont_mask != 0) {
+        /* Verify min_i >= 0 */
+        a_cmp_imm(a, X_TMP5, 0);
+        a_bcond(a, CC_LT, LBL_INNER_HDR_DEOPT(lid));
+        /* Verify max_i < cont_len[ci] for every bare BCE'd container */
+        for (int ci = 0; ci < AJ_MAX_CONTAINERS; ci++) {
+            if ((il->bce_cont_mask & (1U << ci)) == 0) continue;
+            a_ldr(a, X_TMP6, X_CTX, offsetof(AngeloJitCtx, cont_len) + (size_t)ci * 8U);
+            a_cmp(a, X_TMP4, X_TMP6);
+            a_bcond(a, CC_GE, LBL_INNER_HDR_DEOPT(lid));
+        }
+    }
+    /* Verify every affine BCE requirement: 0 <= base + const_off + min_i <= base + const_off + max_i < cont_len (no int64 overflow!) */
+    for (int k = 0; k < il->n_affine_bce; k++) {
+        const AJAffineBCE *ab = &il->affine_bce[k];
+        if (ab->base_local >= 0) {
+            a_load_local(a, jc, ab->base_local, X_TMP0);
+        }
+        else {
+            a_mov_imm64(a, X_TMP0, 0);
+        }
+        if (ab->const_off != 0) {
+            a_mov_imm64(a, X_TMP1, (int64_t)ab->const_off);
+            a_adds(a, X_TMP0, X_TMP0, X_TMP1);
+            a_bcond(a, CC_VS, LBL_INNER_HDR_DEOPT(lid));
+        }
+        a_adds(a, X_TMP1, X_TMP0, X_TMP5); /* base + const_off + min_i */
+        a_bcond(a, CC_VS, LBL_INNER_HDR_DEOPT(lid));
+        a_cmp_imm(a, X_TMP1, 0);
+        a_bcond(a, CC_LT, LBL_INNER_HDR_DEOPT(lid));
+        a_adds(a, X_TMP1, X_TMP0, X_TMP4); /* base + const_off + max_i */
+        a_bcond(a, CC_VS, LBL_INNER_HDR_DEOPT(lid));
+        a_ldr(a, X_TMP6, X_CTX, offsetof(AngeloJitCtx, cont_len) + (size_t)ab->cont_idx * 8U);
+        a_cmp(a, X_TMP1, X_TMP6);
         a_bcond(a, CC_GE, LBL_INNER_HDR_DEOPT(lid));
     }
     a_skip_end_bcond(a, sk_empty, CC_LE);
@@ -1751,16 +2525,77 @@ typedef struct {
     uint8_t type;
     /* Extra compile-time info for constants/methods/slots/containers/globals/ranges */
     uint8_t local_idx;
+    uint8_t is_local;        /* 1 iff value came directly from LOAD_FAST* / STORE_FAST_LOAD_FAST */
+    uint8_t is_fresh;        /* 1 iff CPython guarantees a fresh object (or bool singleton) for LIST_APPEND */
     uint8_t cont_idx;
     uint8_t method_guard_idx;
     uint8_t intrinsic_id;
-    uint8_t src_kind;      /* AJSrcKind for AJ_T_MODULE */
-    uint8_t src_idx;       /* local/deref/global idx for AJ_T_MODULE */
-    uint8_t inner_lid;     /* AJInnerLoop index for AJ_T_VRANGE / AJ_T_VRANGE_IT */
-    int8_t  iv_loop_id;    /* -1=none, 0=outer range IV, 1+lid=inner range IV */
+    uint8_t src_kind;        /* AJSrcKind for AJ_T_MODULE */
+    uint8_t src_idx;         /* local/deref/global idx for AJ_T_MODULE */
+    uint8_t inner_lid;       /* AJInnerLoop index for AJ_T_VRANGE / AJ_T_VRANGE_IT */
+    int8_t  iv_loop_id;      /* -1=none, 0=outer range IV, 1+lid=inner range IV */
+    uint8_t affine_base_p1;  /* 0=no base local, 1+local_idx=invariant int base local */
+    int32_t affine_const_off;/* constant offset added to iv */
     int     is_const_i64;
     int64_t const_i64;
 } AJStackVal;
+
+static inline void
+aj_clear_val_meta(AJStackVal *v)
+{
+    v->is_local = 0;
+    v->is_const_i64 = 0;
+    v->const_i64 = 0;
+    v->iv_loop_id = -1;
+    v->affine_base_p1 = 0;
+    v->affine_const_off = 0;
+}
+
+static inline int
+aj_add_affine_bce(AJAffineBCE *arr, int *count, uint8_t cont_idx, int8_t base_local, int32_t const_off)
+{
+    for (int i = 0; i < *count; i++) {
+        if (arr[i].cont_idx == cont_idx &&
+            arr[i].base_local == base_local &&
+            arr[i].const_off == const_off)
+        {
+            return 1;
+        }
+    }
+    if (*count >= AJ_MAX_AFFINE_BCE) return 0;
+    arr[*count].cont_idx = cont_idx;
+    arr[*count].base_local = base_local;
+    arr[*count].const_off = const_off;
+    (*count)++;
+    return 1;
+}
+
+static inline int
+aj_has_affine_bce(const AJAffineBCE *arr, int count, uint8_t cont_idx, int8_t base_local, int32_t const_off)
+{
+    for (int i = 0; i < count; i++) {
+        if (arr[i].cont_idx == cont_idx &&
+            arr[i].base_local == base_local &&
+            arr[i].const_off == const_off)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static inline int
+aj_is_invariant_int_local(const AngeloJitCode *jc, int8_t iv_loop_id, uint8_t local_idx)
+{
+    if (local_idx >= jc->nlocals || jc->local_types[local_idx] != AJ_T_INT) return 0;
+    if (iv_loop_id == 0) {
+        return (jc->outer_written_locals_mask & (1U << local_idx)) == 0;
+    }
+    if (iv_loop_id > 0 && iv_loop_id - 1 < jc->n_inner_loops) {
+        return (jc->inner_loops[iv_loop_id - 1].written_locals_mask & (1U << local_idx)) == 0;
+    }
+    return 0;
+}
 
 /* Analyze (a==NULL) or emit (a!=NULL) a hardware builtin or math intrinsic call.
  * Returns 1 on success, 0 if unsupported argument count/types. */
@@ -1961,6 +2796,54 @@ aj_handle_intrinsic_call(
         return 1;
     }
 
+    case AJ_INT_FLOAT: {
+        if (nargs != 1) return 0;
+        uint8_t t = args[0].type;
+        if (dst_d > 7) return 0;
+        if (t == AJ_T_FLOAT) {
+            if (a != NULL) a_fmov(a, dst_d, arg_regs[0]);
+        }
+        else if (t == AJ_T_INT || t == AJ_T_BOOL) {
+            /* Hardware SCVTF uses IEEE-754 round-to-nearest-even for all int64,
+             * matching PyLong_AsDouble bit-for-bit without faulting. */
+            if (a != NULL) a_scvtf(a, dst_d, arg_regs[0]);
+        }
+        else {
+            return 0;
+        }
+        ret_val_out->type = AJ_T_FLOAT;
+        *ret_reg_out = dst_d;
+        return 1;
+    }
+
+    case AJ_INT_INT: {
+        if (nargs != 1) return 0;
+        uint8_t t = args[0].type;
+        if (dst_x > 7) return 0;
+        if (t == AJ_T_INT || t == AJ_T_BOOL) {
+            if (a != NULL) a_mov(a, dst_x, arg_regs[0]);
+        }
+        else if (t == AJ_T_FLOAT) {
+            *faulted_out = 1;
+            if (a != NULL) {
+                a_frintz(a, D_TMP0, arg_regs[0]);
+                a_mov_f64(a, D_TMP1, -9223372036854775808.0);
+                a_fcmp(a, D_TMP0, D_TMP1);
+                a_bcond(a, CC_LT, deopt_lbl);
+                a_mov_f64(a, D_TMP1, 9223372036854775808.0);
+                a_fcmp(a, D_TMP0, D_TMP1);
+                a_bcond(a, CC_PL, deopt_lbl);
+                a_fcvtzs(a, dst_x, D_TMP0);
+            }
+        }
+        else {
+            return 0;
+        }
+        ret_val_out->type = AJ_T_INT;
+        *ret_reg_out = dst_x;
+        return 1;
+    }
+
     default:
         return 0;
     }
@@ -2018,8 +2901,21 @@ aj_merge_edge(
         {
             merge_stk[tgt][k].is_const_i64 = 0;
         }
-        if (merge_stk[tgt][k].iv_loop_id != stk[k].iv_loop_id) {
+        if (merge_stk[tgt][k].iv_loop_id != stk[k].iv_loop_id ||
+            merge_stk[tgt][k].affine_base_p1 != stk[k].affine_base_p1 ||
+            merge_stk[tgt][k].affine_const_off != stk[k].affine_const_off)
+        {
             merge_stk[tgt][k].iv_loop_id = -1;
+            merge_stk[tgt][k].affine_base_p1 = 0;
+            merge_stk[tgt][k].affine_const_off = 0;
+        }
+        if (merge_stk[tgt][k].is_local != stk[k].is_local ||
+            merge_stk[tgt][k].local_idx != stk[k].local_idx)
+        {
+            merge_stk[tgt][k].is_local = 0;
+        }
+        if (!stk[k].is_fresh) {
+            merge_stk[tgt][k].is_fresh = 0;
         }
     }
     return 1;
@@ -2945,7 +3841,8 @@ aj_inline_leaf_callable(
         case CALL_LEN:
         case CALL_BUILTIN_O:
         case CALL_BUILTIN_FAST:
-        case CALL_BUILTIN_FAST_WITH_KEYWORDS: {
+        case CALL_BUILTIN_FAST_WITH_KEYWORDS:
+        case CALL_BUILTIN_CLASS: {
             int cnargs = (int)arg;
             if (sp < cnargs + 2) return 0;
             int mpos = sp - cnargs - 2;
@@ -2976,6 +3873,10 @@ aj_inline_leaf_callable(
 
         case COPY: {
             if (arg == 0 || arg > sp || sp >= AJ_MAX_STACK) return 0;
+            /* Duplicating a stack value means a single CPython object would be shared
+             * across both uses (e.g. walrus `[(y := x*2) for x in xs]`), so clear is_fresh
+             * on both source and copy to preserve exact `is` identity in LIST_APPEND! */
+            stk[sp - arg].is_fresh = 0;
             AJStackVal src = stk[sp - arg];
             stk[sp] = src;
             if (src.type == AJ_T_FLOAT) {
@@ -3178,6 +4079,7 @@ aj_inline_leaf_callable(
             memset(&stk[sp], 0, sizeof(AJStackVal));
             stk[sp].type = etype;
             stk[sp].iv_loop_id = -1;
+            stk[sp].is_fresh = (objv.type == AJ_T_BUFFER) ? 1 : 0;
             sreg[sp] = dst;
             sp++;
             break;
@@ -3228,11 +4130,15 @@ aj_inline_leaf_callable(
                      (rhs.type == AJ_T_INT || rhs.type == AJ_T_BOOL))
             {
                 if (base_op == NB_POWER || base_op == NB_MATRIX_MULTIPLY) return 0;
-                if (base_op != NB_AND && base_op != NB_OR && base_op != NB_XOR) {
+                int no_fault = (base_op == NB_AND || base_op == NB_OR || base_op == NB_XOR ||
+                                (base_op == NB_RSHIFT && rhs.is_const_i64 && rhs.const_i64 >= 0));
+                if (!no_fault) {
                     *callee_faulted_out = 1;
                 }
                 if (a != NULL) {
-                    if (!a_emit_int_binop(a, base_op, lr, lr, rr, deopt_lbl)) return 0;
+                    if (!a_emit_int_binop_ex(a, base_op, lr, lr, rr,
+                                             rhs.is_const_i64, rhs.const_i64, deopt_lbl))
+                        return 0;
                 }
                 memset(&stk[sp], 0, sizeof(AJStackVal));
                 stk[sp].type = (lhs.type == AJ_T_BOOL && rhs.type == AJ_T_BOOL &&
@@ -3274,6 +4180,7 @@ aj_inline_leaf_callable(
             }
             int cc = aj_cmp_to_arm_cc(cmp_op, is_flt);
             if (cc < 0) return 0;
+
             int dst_x = (!is_flt) ? lr : next_x;
             if (dst_x > 7) return 0;
             if (a != NULL) {
@@ -3285,6 +4192,9 @@ aj_inline_leaf_callable(
                     if (rhs.type == AJ_T_INT) a_emit_scvtf_exact(a, dr, rr, deopt_lbl);
                     else if (rhs.type == AJ_T_BOOL) a_scvtf(a, dr, rr);
                     a_fcmp(a, dl, dr);
+                }
+                else if (rhs.is_const_i64 && rhs.const_i64 >= 0 && rhs.const_i64 < 4096) {
+                    a_cmp_imm(a, lr, (uint32_t)rhs.const_i64);
                 }
                 else {
                     a_cmp(a, lr, rr);
@@ -3457,24 +4367,21 @@ aj_allocate_pins(AngeloJitCode *jc)
         }
     }
 
-    /* Priority 2: written locals, then read-only locals */
-    for (int pass = 0; pass < 2; pass++) {
-        for (int i = 0; i < jc->nlocals; i++) {
-            if (jc->local_reg[i] >= 0) continue;
-            if (!jc->local_read[i] && !jc->local_written[i]) continue;
-            if (pass == 0 && !jc->local_written[i]) continue;
-            uint8_t t = jc->local_types[i];
-            if (t == AJ_T_FLOAT && next_fp < AJ_MAX_FLT_PINS) {
-                jc->local_reg[i] = (int8_t)(D_PIN0 + next_fp++);
-            }
-            else if ((t == AJ_T_INT || t == AJ_T_BOOL) && next_ip < AJ_MAX_INT_PINS) {
-                jc->local_reg[i] = (int8_t)(X_PIN0 + next_ip++);
-            }
+    /* Priority 2: written locals first; for loops hoist type ptrs & container base
+     * pointers BEFORE read-only int locals (so px/py/pz stay in regs over outer n!). */
+    for (int i = 0; i < jc->nlocals; i++) {
+        if (jc->local_reg[i] >= 0) continue;
+        if (!jc->local_written[i]) continue;
+        uint8_t t = jc->local_types[i];
+        if (t == AJ_T_FLOAT && next_fp < AJ_MAX_FLT_PINS) {
+            jc->local_reg[i] = (int8_t)(D_PIN0 + next_fp++);
+        }
+        else if ((t == AJ_T_INT || t == AJ_T_BOOL) && next_ip < AJ_MAX_INT_PINS) {
+            jc->local_reg[i] = (int8_t)(X_PIN0 + next_ip++);
         }
     }
 
-    /* Priority 3 (loops only): use remaining free callee-saved GPRs to hoist
-     * PyFloat_Type / PyLong_Type and hot container base pointers! */
+    /* Priority 3 (loops only): hoist PyFloat_Type / PyLong_Type and hot container bases! */
     if (jc->is_loop) {
         if (jc->uses_pyfloat_type && next_ip < AJ_MAX_INT_PINS) {
             jc->hoist_pyfloat_reg = (int8_t)(X_PIN0 + next_ip++);
@@ -3484,6 +4391,19 @@ aj_allocate_pins(AngeloJitCode *jc)
         }
         for (int i = 0; i < jc->nconts && next_ip < AJ_MAX_INT_PINS; i++) {
             jc->conts[i].base_reg = (int8_t)(X_PIN0 + next_ip++);
+        }
+    }
+
+    /* Priority 4: read-only locals */
+    for (int i = 0; i < jc->nlocals; i++) {
+        if (jc->local_reg[i] >= 0) continue;
+        if (!jc->local_read[i] || jc->local_written[i]) continue;
+        uint8_t t = jc->local_types[i];
+        if (t == AJ_T_FLOAT && next_fp < AJ_MAX_FLT_PINS) {
+            jc->local_reg[i] = (int8_t)(D_PIN0 + next_fp++);
+        }
+        else if ((t == AJ_T_INT || t == AJ_T_BOOL) && next_ip < AJ_MAX_INT_PINS) {
+            jc->local_reg[i] = (int8_t)(X_PIN0 + next_ip++);
         }
     }
 }
@@ -3508,9 +4428,7 @@ a_emit_loop_prologue(Arm64Asm *a, const AngeloJitCode *jc)
     a_mov(a, X_CTX, 0); /* x19 = ctx */
     a_mov_imm64(a, X_TICK, AJ_BREAKER_PERIOD);
 
-    if (jc->loop_kind == AJ_LOOP_RANGE || jc->loop_kind == AJ_LOOP_LIST ||
-        jc->loop_kind == AJ_LOOP_TUPLE)
-    {
+    if (jc->loop_kind != AJ_LOOP_WHILE) {
         a_ldr(a, X_RSTA, X_CTX, offsetof(AngeloJitCtx, range_start));
         a_ldr(a, X_RSTP, X_CTX, offsetof(AngeloJitCtx, range_step));
         a_ldr(a, X_RLEN, X_CTX, offsetof(AngeloJitCtx, range_len));
@@ -3550,9 +4468,7 @@ a_emit_loop_prologue(Arm64Asm *a, const AngeloJitCode *jc)
 static void
 a_emit_store_pinned_to_ctx(Arm64Asm *a, const AngeloJitCode *jc)
 {
-    if (jc->loop_kind == AJ_LOOP_RANGE || jc->loop_kind == AJ_LOOP_LIST ||
-        jc->loop_kind == AJ_LOOP_TUPLE)
-    {
+    if (jc->loop_kind != AJ_LOOP_WHILE) {
         a_str(a, X_RSTA, X_CTX, offsetof(AngeloJitCtx, range_start));
         a_str(a, X_RLEN, X_CTX, offsetof(AngeloJitCtx, range_len));
     }
@@ -3809,24 +4725,46 @@ aj_prescan_inner_loops(AngeloJitCode *jc, PyCodeObject *code, int start_pc, int 
         }
     }
 
-    /* 5. Count writes to each local across the entire region to identify immutable IVs for BCE */
+    /* 5. Count writes & reads of each local & build per-loop written masks for IV & affine BCE */
     int write_cnt[AJ_MAX_LOCALS];
+    int read_cnt[AJ_MAX_LOCALS];
     memset(write_cnt, 0, sizeof(write_cnt));
+    memset(read_cnt, 0, sizeof(read_cnt));
+    jc->outer_written_locals_mask = 0;
+    for (int i = 0; i < jc->n_inner_loops; i++) jc->inner_loops[i].written_locals_mask = 0;
     for (int pc = start_pc; pc < end_pc; ) {
         uint8_t op = bc[pc].op.code;
         uint8_t arg = bc[pc].op.arg;
         int sz = aj_instr_size(op);
-        if (op == STORE_FAST) {
-            if (arg < AJ_MAX_LOCALS) write_cnt[arg]++;
+        uint32_t wmask = 0;
+        if (op == LOAD_FAST || op == LOAD_FAST_CHECK) {
+            if (arg < AJ_MAX_LOCALS) read_cnt[arg]++;
+        }
+        else if (op == LOAD_FAST_LOAD_FAST) {
+            uint8_t l1 = arg >> 4, l2 = arg & 15;
+            if (l1 < AJ_MAX_LOCALS) read_cnt[l1]++;
+            if (l2 < AJ_MAX_LOCALS) read_cnt[l2]++;
+        }
+        else if (op == STORE_FAST) {
+            if (arg < AJ_MAX_LOCALS) { write_cnt[arg]++; wmask |= (1U << arg); }
         }
         else if (op == STORE_FAST_LOAD_FAST) {
-            uint8_t st = arg >> 4;
-            if (st < AJ_MAX_LOCALS) write_cnt[st]++;
+            uint8_t st = arg >> 4, ld = arg & 15;
+            if (st < AJ_MAX_LOCALS) { write_cnt[st]++; wmask |= (1U << st); }
+            if (ld < AJ_MAX_LOCALS) read_cnt[ld]++;
         }
         else if (op == STORE_FAST_STORE_FAST) {
             uint8_t s1 = arg >> 4, s2 = arg & 15;
-            if (s1 < AJ_MAX_LOCALS) write_cnt[s1]++;
-            if (s2 < AJ_MAX_LOCALS) write_cnt[s2]++;
+            if (s1 < AJ_MAX_LOCALS) { write_cnt[s1]++; wmask |= (1U << s1); }
+            if (s2 < AJ_MAX_LOCALS) { write_cnt[s2]++; wmask |= (1U << s2); }
+        }
+        if (wmask != 0) {
+            jc->outer_written_locals_mask |= wmask;
+            for (int i = 0; i < jc->n_inner_loops; i++) {
+                if (pc >= jc->inner_loops[i].hdr_pc && pc < jc->inner_loops[i].back_end_pc) {
+                    jc->inner_loops[i].written_locals_mask |= wmask;
+                }
+            }
         }
         pc += sz;
     }
@@ -3839,7 +4777,47 @@ aj_prescan_inner_loops(AngeloJitCode *jc, PyCodeObject *code, int start_pc, int 
             else if (op1 == STORE_FAST_LOAD_FAST) iv = bc[p1].op.arg >> 4;
             if (iv < jc->nlocals && write_cnt[iv] == 1) {
                 jc->outer_iv_local = iv;
+                if (read_cnt[iv] == 1) jc->local_fresh_mask |= (1U << iv);
             }
+        }
+    }
+    else if (jc->loop_kind == AJ_LOOP_SEQBUF) {
+        int p1 = start_pc + aj_instr_size(bc[start_pc].op.code);
+        if (p1 < end_pc) {
+            uint8_t op1 = bc[p1].op.code;
+            uint8_t lv = 0xFF;
+            if (op1 == STORE_FAST) lv = bc[p1].op.arg;
+            else if (op1 == STORE_FAST_LOAD_FAST) lv = bc[p1].op.arg >> 4;
+            if (lv < jc->nlocals && write_cnt[lv] == 1 && read_cnt[lv] == 1) {
+                jc->local_fresh_mask |= (1U << lv);
+            }
+        }
+    }
+    else if (jc->loop_kind == AJ_LOOP_ENUMERATE || jc->loop_kind == AJ_LOOP_ZIP2) {
+        int p1 = start_pc + aj_instr_size(bc[start_pc].op.code);
+        if (p1 < end_pc) {
+            int p2 = p1 + aj_instr_size(bc[p1].op.code); /* after UNPACK_SEQUENCE 2 */
+            uint8_t v0 = 0xFF, v1 = 0xFF;
+            if (p2 < end_pc && bc[p2].op.code == STORE_FAST_STORE_FAST) {
+                v0 = bc[p2].op.arg >> 4;
+                v1 = bc[p2].op.arg & 15;
+            }
+            else if (p2 < end_pc && bc[p2].op.code == STORE_FAST) {
+                v0 = bc[p2].op.arg;
+                int p3 = p2 + aj_instr_size(bc[p2].op.code);
+                if (p3 < end_pc && (bc[p3].op.code == STORE_FAST || bc[p3].op.code == STORE_FAST_LOAD_FAST)) {
+                    v1 = (bc[p3].op.code == STORE_FAST) ? bc[p3].op.arg : (bc[p3].op.arg >> 4);
+                }
+            }
+            int s0_fresh = (jc->loop_kind == AJ_LOOP_ENUMERATE) ||
+                           (jc->iter0_sit_kind != AJ_SIT_LIST && jc->iter0_sit_kind != AJ_SIT_TUPLE);
+            int s1_fresh = (jc->loop_kind == AJ_LOOP_ENUMERATE)
+                           ? (jc->iter0_sit_kind != AJ_SIT_LIST && jc->iter0_sit_kind != AJ_SIT_TUPLE)
+                           : (jc->iter1_sit_kind != AJ_SIT_LIST && jc->iter1_sit_kind != AJ_SIT_TUPLE);
+            if (s0_fresh && v0 < jc->nlocals && write_cnt[v0] == 1 && read_cnt[v0] == 1)
+                jc->local_fresh_mask |= (1U << v0);
+            if (s1_fresh && v1 < jc->nlocals && write_cnt[v1] == 1 && read_cnt[v1] == 1)
+                jc->local_fresh_mask |= (1U << v1);
         }
     }
     for (int i = 0; i < jc->n_inner_loops; i++) {
@@ -3853,6 +4831,7 @@ aj_prescan_inner_loops(AngeloJitCode *jc, PyCodeObject *code, int start_pc, int 
             else if (op1 == STORE_FAST_LOAD_FAST) iv = bc[p1].op.arg >> 4;
             if (iv < jc->nlocals && write_cnt[iv] == 1) {
                 il->iv_local = iv;
+                il->iv_single_read = (read_cnt[iv] == 1) ? 1 : 0;
             }
         }
     }
@@ -3880,10 +4859,14 @@ static void
 aj_detect_outer_unroll(AngeloJitCode *jc, PyCodeObject *code, int start_pc, int end_pc)
 {
     jc->unroll_kind = 0;
-    if (jc->n_inner_loops != 0 || jc->nslots != 0 || jc->nguards != 0) return;
+    if (jc->n_inner_loops != 0 || jc->nslots != 0 || jc->nguards != 0 || jc->has_list_append) return;
 
     _Py_CODEUNIT *bc = _PyCode_CODE(code);
     int body_pc = start_pc + aj_instr_size(bc[start_pc].op.code);
+    if (jc->loop_kind == AJ_LOOP_ENUMERATE || jc->loop_kind == AJ_LOOP_ZIP2) {
+        if (body_pc >= end_pc) return;
+        body_pc += aj_instr_size(bc[body_pc].op.code); /* skip UNPACK_SEQUENCE 2 */
+    }
     /* Verify single basic block ending with JUMP_BACKWARD to start_pc */
     for (int pc = body_pc; pc < end_pc; ) {
         uint8_t op = bc[pc].op.code;
@@ -3895,26 +4878,38 @@ aj_detect_outer_unroll(AngeloJitCode *jc, PyCodeObject *code, int start_pc, int 
         pc += sz;
     }
 
-    /* Pattern 1: FOR_ITER_LIST / FOR_ITER_TUPLE sum:
-     *   STORE_FAST x; (LOAD_FAST s + LOAD_FAST x | LOAD_FAST_LOAD_FAST (s, x));
-     *   BINARY_OP*(+ / +=); STORE_FAST s; JUMP_BACKWARD */
-    if (jc->loop_kind == AJ_LOOP_LIST || jc->loop_kind == AJ_LOOP_TUPLE) {
+    /* Pattern 1: FOR_ITER_LIST / FOR_ITER_TUPLE / FOR_ITER_SEQBUF sum:
+     *   (STORE_FAST x; LOAD_FAST_LOAD_FAST(s, x) | STORE_FAST x; LOAD_FAST s; LOAD_FAST x |
+     *    STORE_FAST_LOAD_FAST(x, s); LOAD_FAST x); BINARY_OP*(+ / +=); STORE_FAST s; JUMP_BACKWARD */
+    if (jc->loop_kind == AJ_LOOP_LIST || jc->loop_kind == AJ_LOOP_TUPLE ||
+        jc->loop_kind == AJ_LOOP_SEQBUF)
+    {
         int pc = body_pc;
-        if (pc >= end_pc || bc[pc].op.code != STORE_FAST) return;
-        uint8_t x_loc = bc[pc].op.arg;
-        pc += aj_instr_size(bc[pc].op.code);
-        uint8_t s_loc = 0xFF, r_loc = 0xFF;
-        if (pc < end_pc && bc[pc].op.code == LOAD_FAST_LOAD_FAST) {
-            s_loc = bc[pc].op.arg >> 4;
-            r_loc = bc[pc].op.arg & 15;
-            pc += aj_instr_size(bc[pc].op.code);
-        }
-        else if (pc < end_pc && (bc[pc].op.code == LOAD_FAST || bc[pc].op.code == LOAD_FAST_CHECK)) {
-            s_loc = bc[pc].op.arg;
+        uint8_t x_loc = 0xFF, s_loc = 0xFF, r_loc = 0xFF;
+        if (pc < end_pc && bc[pc].op.code == STORE_FAST_LOAD_FAST) {
+            x_loc = bc[pc].op.arg >> 4;
+            s_loc = bc[pc].op.arg & 15;
             pc += aj_instr_size(bc[pc].op.code);
             if (pc >= end_pc || (bc[pc].op.code != LOAD_FAST && bc[pc].op.code != LOAD_FAST_CHECK)) return;
             r_loc = bc[pc].op.arg;
             pc += aj_instr_size(bc[pc].op.code);
+        }
+        else if (pc < end_pc && bc[pc].op.code == STORE_FAST) {
+            x_loc = bc[pc].op.arg;
+            pc += aj_instr_size(bc[pc].op.code);
+            if (pc < end_pc && bc[pc].op.code == LOAD_FAST_LOAD_FAST) {
+                s_loc = bc[pc].op.arg >> 4;
+                r_loc = bc[pc].op.arg & 15;
+                pc += aj_instr_size(bc[pc].op.code);
+            }
+            else if (pc < end_pc && (bc[pc].op.code == LOAD_FAST || bc[pc].op.code == LOAD_FAST_CHECK)) {
+                s_loc = bc[pc].op.arg;
+                pc += aj_instr_size(bc[pc].op.code);
+                if (pc >= end_pc || (bc[pc].op.code != LOAD_FAST && bc[pc].op.code != LOAD_FAST_CHECK)) return;
+                r_loc = bc[pc].op.arg;
+                pc += aj_instr_size(bc[pc].op.code);
+            }
+            else return;
         }
         else return;
         if (r_loc != x_loc || s_loc == x_loc || s_loc >= jc->nlocals) return;
@@ -4096,20 +5091,2061 @@ aj_detect_outer_unroll(AngeloJitCode *jc, PyCodeObject *code, int start_pc, int 
             jc->unroll_c1 = (uint8_t)cidx[1];
         }
     }
+
+    /* Pattern 4: AJ_LOOP_ZIP2 float dot product: for a, b in zip(xs, ys): s += a * b */
+    if (jc->loop_kind == AJ_LOOP_ZIP2 &&
+        jc->iter_elem_type == AJ_T_FLOAT && jc->iter1_elem_type == AJ_T_FLOAT &&
+        jc->iter0_sit_kind != AJ_SIT_RANGE && jc->iter1_sit_kind != AJ_SIT_RANGE)
+    {
+        int pc = body_pc;
+        uint8_t a_loc = 0xFF, b_loc = 0xFF;
+        if (pc < end_pc && bc[pc].op.code == STORE_FAST_STORE_FAST) {
+            a_loc = bc[pc].op.arg >> 4;
+            b_loc = bc[pc].op.arg & 15;
+            pc += aj_instr_size(bc[pc].op.code);
+        }
+        else if (pc < end_pc && bc[pc].op.code == STORE_FAST) {
+            a_loc = bc[pc].op.arg;
+            pc += aj_instr_size(bc[pc].op.code);
+            if (pc >= end_pc || bc[pc].op.code != STORE_FAST) return;
+            b_loc = bc[pc].op.arg;
+            pc += aj_instr_size(bc[pc].op.code);
+        }
+        else return;
+        if (a_loc == b_loc || a_loc >= jc->nlocals || b_loc >= jc->nlocals) return;
+
+        /* Expect loads of (s, a, b) or (s, b, a) via LOAD_FAST* / LOAD_FAST_LOAD_FAST */
+        uint8_t lds[3] = { 0xFF, 0xFF, 0xFF };
+        int nld = 0;
+        while (nld < 3 && pc < end_pc) {
+            uint8_t lop = bc[pc].op.code;
+            if (lop == LOAD_FAST_LOAD_FAST && nld <= 1) {
+                lds[nld++] = bc[pc].op.arg >> 4;
+                lds[nld++] = bc[pc].op.arg & 15;
+                pc += aj_instr_size(lop);
+            }
+            else if (lop == LOAD_FAST || lop == LOAD_FAST_CHECK) {
+                lds[nld++] = bc[pc].op.arg;
+                pc += aj_instr_size(lop);
+            }
+            else break;
+        }
+        if (nld != 3) return;
+        uint8_t s_loc = lds[0];
+        if (s_loc >= jc->nlocals || s_loc == a_loc || s_loc == b_loc ||
+            jc->local_types[s_loc] != AJ_T_FLOAT) return;
+        if (!((lds[1] == a_loc && lds[2] == b_loc) || (lds[1] == b_loc && lds[2] == a_loc)))
+            return;
+        if (pc >= end_pc) return;
+        uint8_t mop = bc[pc].op.code, marg = bc[pc].op.arg;
+        int bm = (marg >= 13) ? (marg - 13) : marg;
+        if ((mop != BINARY_OP && mop != BINARY_OP_MULTIPLY_FLOAT) || bm != NB_MULTIPLY) return;
+        pc += aj_instr_size(mop);
+        if (pc >= end_pc) return;
+        uint8_t aop = bc[pc].op.code, aarg = bc[pc].op.arg;
+        int ba = (aarg >= 13) ? (aarg - 13) : aarg;
+        if ((aop != BINARY_OP && aop != BINARY_OP_ADD_FLOAT) || ba != NB_ADD) return;
+        pc += aj_instr_size(aop);
+        if (pc >= end_pc || bc[pc].op.code != STORE_FAST || bc[pc].op.arg != s_loc) return;
+        pc += aj_instr_size(bc[pc].op.code);
+        if (pc >= end_pc || (bc[pc].op.code != JUMP_BACKWARD && bc[pc].op.code != JUMP_BACKWARD_NO_INTERRUPT))
+            return;
+        jc->unroll_kind = 4;
+        jc->unroll_acc_local = s_loc;
+        jc->unroll_c0 = a_loc;
+        jc->unroll_c1 = b_loc;
+        jc->unroll_op = (lds[1] == b_loc) ? 1 : 0; /* preserve exact NaN payload order (a*b vs b*a) */
+    }
+}
+
+static int
+aj_is_cont_affine_bce(const AngeloJitCode *jc, int lid, uint8_t ci, int8_t base_loc, int32_t const_off)
+{
+    if (base_loc < 0 && const_off == 0) {
+        uint8_t mask = (lid < 0) ? jc->outer_bce_cont_mask : jc->inner_loops[lid].bce_cont_mask;
+        return (mask & (1U << ci)) != 0;
+    }
+    if (lid < 0) {
+        return aj_has_affine_bce(jc->outer_affine_bce, jc->n_outer_affine_bce, ci, base_loc, const_off);
+    }
+    return aj_has_affine_bce(jc->inner_loops[lid].affine_bce, jc->inner_loops[lid].n_affine_bce,
+                             ci, base_loc, const_off);
+}
+
+static int
+aj_find_cont_by_src(const AngeloJitCode *jc, uint8_t src_kind, uint8_t src_idx)
+{
+    for (int c = 0; c < jc->nconts; c++) {
+        if (jc->conts[c].src_kind == src_kind && jc->conts[c].src_idx == src_idx) {
+            return c;
+        }
+    }
+    return -1;
+}
+
+/* Symbolic single-block NEON vector kernel detector for BOTH inner (lid >= 0) and
+ * outer (lid < 0) FOR_ITER_RANGE loops. Detects:
+ *   - AJ_VEC_SAXPY : C[cbase+j] op= (scalar * B[bbase+j] | B[bbase+j] | scalar)
+ *   - AJ_VEC_BINOP : C[cbase+j] = (A[abase+j] op B[bbase+j] | A op scalar | scalar op A)
+ *   - AJ_VEC_NBODY : dx=xi-px[j]; dy=yi-py[j]; dz=zi-pz[j]; energy += 1.0/math.sqrt(dx^2+dy^2+dz^2+eps)
+ *   - AJ_VEC_SQRT  : s += math.sqrt(a[i] [+ const])
+ * Every detected kernel is 100% IEEE-754 bit-exact (NO auto-FMA, NO reduction reassociation!). */
+static void
+aj_detect_vec_kernel(const AngeloJitCode *jc, PyCodeObject *code,
+                     int hdr_pc, int back_end_pc, int lid, AJVecSpec *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (jc->has_list_append) return;
+    uint8_t iv = (lid < 0) ? jc->outer_iv_local : jc->inner_loops[lid].iv_local;
+    if (iv == 0xFF) return;
+    if (lid < 0 && (jc->loop_kind != AJ_LOOP_RANGE || jc->n_inner_loops != 0 || jc->nslots != 0 || jc->nguards != 0))
+        return;
+    if (lid >= 0 && (!jc->inner_loops[lid].is_for_range || jc->nslots != 0 || jc->nguards != 0))
+        return;
+    /* Reject if this loop contains any nested inner loop */
+    if (lid >= 0) {
+        for (int k = 0; k < jc->n_inner_loops; k++) {
+            if (k != lid && jc->inner_loops[k].hdr_pc > hdr_pc && jc->inner_loops[k].hdr_pc < back_end_pc)
+                return;
+        }
+    }
+
+    _Py_CODEUNIT *bc = _PyCode_CODE(code);
+    int body_pc = hdr_pc + aj_instr_size(bc[hdr_pc].op.code);
+    /* Verify single basic block ending with JUMP_BACKWARD to hdr_pc */
+    int back_pc = -1;
+    for (int pc = body_pc; pc < back_end_pc; ) {
+        uint8_t op = bc[pc].op.code;
+        int sz = aj_instr_size(op);
+        if (op == EXTENDED_ARG || op == POP_JUMP_IF_FALSE || op == POP_JUMP_IF_TRUE || op == JUMP_FORWARD)
+            return;
+        if (op == JUMP_BACKWARD || op == JUMP_BACKWARD_NO_INTERRUPT) {
+            int tgt = pc + sz - (int)bc[pc].op.arg;
+            if (tgt != hdr_pc || back_pc >= 0) return;
+            back_pc = pc;
+            break;
+        }
+        pc += sz;
+    }
+    if (back_pc < 0) return;
+
+    uint32_t wmask = (lid < 0) ? jc->outer_written_locals_mask : jc->inner_loops[lid].written_locals_mask;
+
+    enum {
+        SV_NONE = 0,
+        SV_IV,
+        SV_INV_INT,
+        SV_CONST_I64,
+        SV_AFFINE,
+        SV_CONT,
+        SV_LOAD,
+        SV_INV_FLT,
+        SV_ACC_FLT,       /* read of written float accumulator local (s / energy) */
+        SV_SCALED_LOAD,   /* scalar * B[idx] or B[idx] * scalar */
+        SV_SAXPY_VAL,     /* C[idx] op= (scalar*B | B | scalar) */
+        SV_BINOP_VAL,     /* A[idx] op B[idx] | A[idx] op scalar | scalar op A[idx] */
+        SV_MOD_MATH,
+        SV_INTR_SQRT,
+        SV_NULL,
+        SV_SQRT_ARG,      /* a[i] + const (for AJ_VEC_SQRT) */
+        SV_SQRT_RES,      /* math.sqrt(a[i] [+ const]) */
+        SV_SQRT_ACC,      /* s + math.sqrt(...) */
+        SV_NB_DIFF,       /* xi - px[j] */
+        SV_NB_DIFF_LOC,   /* loaded dx/dy/dz local */
+        SV_NB_SQ,         /* dx*dx */
+        SV_NB_SUM2,       /* dx*dx + dy*dy */
+        SV_NB_SUM3,       /* dx*dx + dy*dy + dz*dz */
+        SV_NB_D2,         /* dx*dx + dy*dy + dz*dz + eps */
+        SV_NB_SQRT,       /* math.sqrt(d2) */
+        SV_NB_RECIP,      /* 1.0 / math.sqrt(d2) */
+        SV_NB_ACC,        /* energy + recip */
+    };
+    typedef struct {
+        int      kind;
+        uint8_t  c0, c1;
+        int8_t   b0, b1;
+        int32_t  o0, o1;
+        uint8_t  loc;
+        uint8_t  acc_op;
+        uint8_t  has_scalar, scalar_is_const, scalar_local, scalar_on_left;
+        uint8_t  has_src0, has_src1;
+        int64_t  ci64;
+        double   cf64;
+        uint8_t  nb_axis;
+    } SymVal;
+
+    SymVal stk[AJ_MAX_STACK];
+    int sp = 0;
+    memset(&stk[0], 0, sizeof(SymVal));
+    stk[0].kind = SV_IV;
+    sp = 1;
+
+    /* Track NBODY axis locals: axis 0=dx, 1=dy, 2=dz */
+    int nb_count = 0;
+    uint8_t nb_xi[3] = {0xFF, 0xFF, 0xFF};
+    uint8_t nb_dx[3] = {0xFF, 0xFF, 0xFF};
+    uint8_t nb_cont[3] = {0xFF, 0xFF, 0xFF};
+    double  nb_eps = 0.0;
+
+    int iv_stored = 0;
+    AJVecSpec cand;
+    memset(&cand, 0, sizeof(cand));
+
+    for (int pc = body_pc; pc < back_pc; ) {
+        uint8_t op = bc[pc].op.code;
+        uint8_t arg = bc[pc].op.arg;
+        int sz = aj_instr_size(op);
+        if (cand.kind != AJ_VEC_NONE) return; /* no trailing ops after final store */
+
+        switch (op) {
+        case NOP:
+            break;
+
+        case PUSH_NULL:
+            if (sp >= AJ_MAX_STACK) return;
+            memset(&stk[sp], 0, sizeof(SymVal));
+            stk[sp++].kind = SV_NULL;
+            break;
+
+        case LOAD_FAST:
+        case LOAD_FAST_CHECK:
+        case LOAD_FAST_LOAD_FAST: {
+            uint8_t pair[2];
+            int cnt = 1;
+            if (op == LOAD_FAST_LOAD_FAST) { pair[0] = arg >> 4; pair[1] = arg & 15; cnt = 2; }
+            else { pair[0] = arg; }
+            for (int k = 0; k < cnt; k++) {
+                uint8_t li = pair[k];
+                if (li >= jc->nlocals || sp >= AJ_MAX_STACK) return;
+                memset(&stk[sp], 0, sizeof(SymVal));
+                uint8_t lt = jc->local_types[li];
+                if (li == iv) {
+                    stk[sp].kind = SV_IV;
+                }
+                else if (lt == AJ_T_INT && (wmask & (1U << li)) == 0) {
+                    stk[sp].kind = SV_INV_INT;
+                    stk[sp].loc = li;
+                }
+                else if (lt == AJ_T_BUFFER) {
+                    int ci = aj_find_cont_by_src(jc, AJ_SRC_LOCAL, li);
+                    if (ci < 0) return;
+                    stk[sp].kind = SV_CONT;
+                    stk[sp].c0 = (uint8_t)ci;
+                }
+                else if (lt == AJ_T_FLOAT) {
+                    int found_nb = -1;
+                    for (int ax = 0; ax < nb_count; ax++) {
+                        if (nb_dx[ax] == li) { found_nb = ax; break; }
+                    }
+                    if (found_nb >= 0) {
+                        stk[sp].kind = SV_NB_DIFF_LOC;
+                        stk[sp].nb_axis = (uint8_t)found_nb;
+                    }
+                    else if ((wmask & (1U << li)) == 0) {
+                        stk[sp].kind = SV_INV_FLT;
+                        stk[sp].loc = li;
+                    }
+                    else {
+                        stk[sp].kind = SV_ACC_FLT;
+                        stk[sp].loc = li;
+                    }
+                }
+                else if (lt == AJ_T_MODULE) {
+                    stk[sp].kind = SV_MOD_MATH;
+                    stk[sp].loc = li;
+                    stk[sp].c0 = AJ_SRC_LOCAL;
+                }
+                else if (lt == AJ_T_INTRINSIC) {
+                    int ok_sq = 0;
+                    for (int g = 0; g < jc->nlocal_obj_guards; g++) {
+                        if (jc->local_obj_guards[g].local_idx == li &&
+                            jc->local_obj_guards[g].intrinsic_id == AJ_INT_MATH_SQRT)
+                        {
+                            ok_sq = 1;
+                            break;
+                        }
+                    }
+                    if (!ok_sq) return;
+                    stk[sp].kind = SV_INTR_SQRT;
+                }
+                else {
+                    return;
+                }
+                sp++;
+            }
+            break;
+        }
+
+        case LOAD_DEREF: {
+            if (sp >= AJ_MAX_STACK) return;
+            int di = -1;
+            for (int d = 0; d < jc->nderefs; d++) {
+                if (jc->derefs[d].cell_idx == arg) { di = d; break; }
+            }
+            if (di < 0) return;
+            memset(&stk[sp], 0, sizeof(SymVal));
+            uint8_t vt = jc->derefs[di].val_type;
+            if (vt == AJ_T_BUFFER) {
+                stk[sp].kind = SV_CONT;
+                stk[sp].c0 = jc->derefs[di].cont_idx;
+            }
+            else if (vt == AJ_T_MODULE) {
+                stk[sp].kind = SV_MOD_MATH;
+                stk[sp].loc = (uint8_t)di;
+                stk[sp].c0 = AJ_SRC_DEREF;
+            }
+            else if (vt == AJ_T_INTRINSIC && jc->derefs[di].intrinsic_id == AJ_INT_MATH_SQRT) {
+                stk[sp].kind = SV_INTR_SQRT;
+            }
+            else return;
+            sp++;
+            break;
+        }
+
+        case LOAD_GLOBAL:
+        case LOAD_GLOBAL_MODULE:
+        case LOAD_GLOBAL_BUILTIN: {
+            int push_null = (arg & 1);
+            if (sp + 1 + push_null > AJ_MAX_STACK) return;
+            PyObject *gn = PyTuple_GET_ITEM(code->co_names, arg >> 1);
+            int gi = -1;
+            for (int g = 0; g < jc->nglobals; g++) {
+                if ((jc->globals[g].kind == AJ_G_MODULE || jc->globals[g].kind == AJ_G_BUILTIN) &&
+                    jc->globals[g].name == gn)
+                {
+                    gi = g;
+                    break;
+                }
+            }
+            if (gi < 0) return;
+            memset(&stk[sp], 0, sizeof(SymVal));
+            uint8_t vt = jc->globals[gi].val_type;
+            if (vt == AJ_T_BUFFER) {
+                stk[sp].kind = SV_CONT;
+                stk[sp].c0 = jc->globals[gi].cont_idx;
+            }
+            else if (vt == AJ_T_MODULE) {
+                stk[sp].kind = SV_MOD_MATH;
+                stk[sp].loc = (uint8_t)gi;
+                stk[sp].c0 = AJ_SRC_GLOBAL;
+            }
+            else if (vt == AJ_T_INTRINSIC && jc->globals[gi].intrinsic_id == AJ_INT_MATH_SQRT) {
+                stk[sp].kind = SV_INTR_SQRT;
+            }
+            else return;
+            sp++;
+            if (push_null) {
+                memset(&stk[sp], 0, sizeof(SymVal));
+                stk[sp++].kind = SV_NULL;
+            }
+            break;
+        }
+
+        case LOAD_ATTR:
+        case LOAD_ATTR_MODULE: {
+            if (sp < 1 || stk[sp - 1].kind != SV_MOD_MATH) return;
+            int push_null = (arg & 1);
+            if (push_null && sp >= AJ_MAX_STACK) return;
+            PyObject *an = PyTuple_GET_ITEM(code->co_names, arg >> 1);
+            int gi = -1;
+            for (int g = 0; g < jc->nglobals; g++) {
+                if (jc->globals[g].kind == AJ_G_MOD_ATTR &&
+                    jc->globals[g].parent_src == stk[sp - 1].c0 &&
+                    jc->globals[g].parent_idx == stk[sp - 1].loc &&
+                    jc->globals[g].name == an)
+                {
+                    gi = g;
+                    break;
+                }
+            }
+            if (gi < 0 || jc->globals[gi].val_type != AJ_T_INTRINSIC ||
+                jc->globals[gi].intrinsic_id != AJ_INT_MATH_SQRT)
+                return;
+            memset(&stk[sp - 1], 0, sizeof(SymVal));
+            stk[sp - 1].kind = SV_INTR_SQRT;
+            if (push_null) {
+                memset(&stk[sp], 0, sizeof(SymVal));
+                stk[sp++].kind = SV_NULL;
+            }
+            break;
+        }
+
+        case LOAD_CONST: {
+            if (sp >= AJ_MAX_STACK) return;
+            PyObject *c = PyTuple_GET_ITEM(code->co_consts, arg);
+            double dv;
+            int64_t ivc;
+            memset(&stk[sp], 0, sizeof(SymVal));
+            if (aj_unbox_f64(c, &dv)) {
+                stk[sp].kind = SV_INV_FLT;
+                stk[sp].scalar_is_const = 1;
+                stk[sp].cf64 = dv;
+            }
+            else if (aj_unbox_i64(c, &ivc)) {
+                stk[sp].kind = SV_CONST_I64;
+                stk[sp].ci64 = ivc;
+            }
+            else return;
+            sp++;
+            break;
+        }
+
+        case COPY:
+            if (arg == 0 || arg > sp || sp >= AJ_MAX_STACK) return;
+            stk[sp] = stk[sp - arg];
+            sp++;
+            break;
+
+        case SWAP: {
+            if (arg < 2 || arg > sp) return;
+            SymVal tmp = stk[sp - 1];
+            stk[sp - 1] = stk[sp - arg];
+            stk[sp - arg] = tmp;
+            break;
+        }
+
+        case STORE_FAST:
+        case STORE_FAST_LOAD_FAST: {
+            uint8_t st = (op == STORE_FAST) ? arg : (uint8_t)(arg >> 4);
+            if (sp < 1) return;
+            SymVal v = stk[--sp];
+            if (!iv_stored && st == iv && v.kind == SV_IV) {
+                iv_stored = 1;
+            }
+            else if (v.kind == SV_NB_DIFF && nb_count < 3 && st < jc->nlocals &&
+                     jc->local_types[st] == AJ_T_FLOAT && st != iv)
+            {
+                for (int ax = 0; ax < nb_count; ax++) {
+                    if (nb_dx[ax] == st) return;
+                }
+                nb_xi[nb_count] = v.loc;
+                nb_dx[nb_count] = st;
+                nb_cont[nb_count] = v.c0;
+                nb_count++;
+            }
+            else if (v.kind == SV_NB_ACC && v.loc == st && nb_count == 3 && sp == 0) {
+                for (int ax = 0; ax < 3; ax++) {
+                    if (nb_dx[ax] == st || nb_xi[ax] == st) return;
+                }
+                cand.kind = AJ_VEC_NBODY;
+                cand.src0_cont = nb_cont[0];
+                cand.src1_cont = nb_cont[1];
+                cand.src2_cont = nb_cont[2];
+                cand.scalar_const = nb_eps;
+                cand.aux_locals[0] = nb_xi[0];
+                cand.aux_locals[1] = nb_xi[1];
+                cand.aux_locals[2] = nb_xi[2];
+                cand.aux_locals[3] = nb_dx[0];
+                cand.aux_locals[4] = nb_dx[1];
+                cand.aux_locals[5] = nb_dx[2];
+                cand.aux_locals[6] = st;
+            }
+            else if (v.kind == SV_SQRT_ACC && v.loc == st && sp == 0) {
+                cand.kind = AJ_VEC_SQRT;
+                cand.src0_cont = v.c0;
+                cand.src0_base_local = v.b0;
+                cand.src0_const_off = v.o0;
+                cand.has_scalar = v.has_scalar;
+                cand.scalar_const = v.cf64;
+                cand.aux_locals[0] = st;
+            }
+            else {
+                return;
+            }
+            if (op == STORE_FAST_LOAD_FAST) {
+                uint8_t ld = (uint8_t)(arg & 15);
+                if (ld >= jc->nlocals || sp >= AJ_MAX_STACK) return;
+                memset(&stk[sp], 0, sizeof(SymVal));
+                uint8_t lt = jc->local_types[ld];
+                if (ld == iv) stk[sp].kind = SV_IV;
+                else if (lt == AJ_T_INT && (wmask & (1U << ld)) == 0) { stk[sp].kind = SV_INV_INT; stk[sp].loc = ld; }
+                else if (lt == AJ_T_BUFFER) {
+                    int ci = aj_find_cont_by_src(jc, AJ_SRC_LOCAL, ld);
+                    if (ci < 0) return;
+                    stk[sp].kind = SV_CONT; stk[sp].c0 = (uint8_t)ci;
+                }
+                else if (lt == AJ_T_FLOAT) {
+                    int found_nb = -1;
+                    for (int ax = 0; ax < nb_count; ax++) {
+                        if (nb_dx[ax] == ld) { found_nb = ax; break; }
+                    }
+                    if (found_nb >= 0) { stk[sp].kind = SV_NB_DIFF_LOC; stk[sp].nb_axis = (uint8_t)found_nb; }
+                    else if ((wmask & (1U << ld)) == 0) { stk[sp].kind = SV_INV_FLT; stk[sp].loc = ld; }
+                    else { stk[sp].kind = SV_ACC_FLT; stk[sp].loc = ld; }
+                }
+                else return;
+                sp++;
+            }
+            break;
+        }
+
+        case BINARY_SUBSCR:
+        case BINARY_SUBSCR_LIST_INT:
+        case BINARY_SUBSCR_TUPLE_INT: {
+            if (sp < 2) return;
+            SymVal idxv = stk[sp - 1];
+            SymVal objv = stk[sp - 2];
+            sp -= 2;
+            if (objv.kind != SV_CONT) return;
+            int8_t bl = -1;
+            int32_t co = 0;
+            if (idxv.kind == SV_IV) { bl = -1; co = 0; }
+            else if (idxv.kind == SV_AFFINE) { bl = idxv.b0; co = idxv.o0; }
+            else return;
+            const AJContSpec *cs = &jc->conts[objv.c0];
+            if (cs->kind != AJ_T_BUFFER || (cs->buf_fmt != AJ_BUF_F64 && cs->buf_fmt != AJ_BUF_F32))
+                return;
+            if (!aj_is_cont_affine_bce(jc, lid, objv.c0, bl, co)) return;
+            memset(&stk[sp], 0, sizeof(SymVal));
+            stk[sp].kind = SV_LOAD;
+            stk[sp].c0 = objv.c0;
+            stk[sp].b0 = bl;
+            stk[sp].o0 = co;
+            sp++;
+            break;
+        }
+
+        case STORE_SUBSCR:
+        case STORE_SUBSCR_LIST_INT: {
+            if (sp != 3) return;
+            SymVal idxv = stk[2];
+            SymVal objv = stk[1];
+            SymVal valv = stk[0];
+            sp = 0;
+            if (objv.kind != SV_CONT) return;
+            int8_t bl = -1;
+            int32_t co = 0;
+            if (idxv.kind == SV_IV) { bl = -1; co = 0; }
+            else if (idxv.kind == SV_AFFINE) { bl = idxv.b0; co = idxv.o0; }
+            else return;
+            const AJContSpec *cs = &jc->conts[objv.c0];
+            if (cs->kind != AJ_T_BUFFER || (cs->buf_fmt != AJ_BUF_F64 && cs->buf_fmt != AJ_BUF_F32))
+                return;
+            if (!aj_is_cont_affine_bce(jc, lid, objv.c0, bl, co)) return;
+
+            if (valv.kind == SV_SAXPY_VAL &&
+                valv.c0 == objv.c0 && valv.b0 == bl && valv.o0 == co)
+            {
+                cand.kind = AJ_VEC_SAXPY;
+                cand.dst_cont = objv.c0;
+                cand.dst_base_local = bl;
+                cand.dst_const_off = co;
+                cand.has_src0 = valv.has_src0;
+                cand.src0_cont = valv.c1;
+                cand.src0_base_local = valv.b1;
+                cand.src0_const_off = valv.o1;
+                cand.has_scalar = valv.has_scalar;
+                cand.scalar_is_const = valv.scalar_is_const;
+                cand.scalar_local = valv.scalar_local;
+                cand.scalar_on_left = valv.scalar_on_left;
+                cand.scalar_const = valv.cf64;
+                cand.acc_op = valv.acc_op;
+            }
+            else if (valv.kind == SV_BINOP_VAL || valv.kind == SV_SCALED_LOAD) {
+                cand.kind = AJ_VEC_BINOP;
+                cand.dst_cont = objv.c0;
+                cand.dst_base_local = bl;
+                cand.dst_const_off = co;
+                cand.has_src0 = 1;
+                cand.src0_cont = valv.c0;
+                cand.src0_base_local = valv.b0;
+                cand.src0_const_off = valv.o0;
+                cand.has_src1 = (valv.kind == SV_BINOP_VAL) ? valv.has_src1 : 0;
+                cand.src1_cont = valv.c1;
+                cand.src1_base_local = valv.b1;
+                cand.src1_const_off = valv.o1;
+                cand.has_scalar = (valv.kind == SV_SCALED_LOAD) ? 1 : valv.has_scalar;
+                cand.scalar_is_const = valv.scalar_is_const;
+                cand.scalar_local = valv.scalar_local;
+                cand.scalar_on_left = valv.scalar_on_left;
+                cand.scalar_const = valv.cf64;
+                cand.acc_op = (valv.kind == SV_SCALED_LOAD) ? NB_MULTIPLY : valv.acc_op;
+            }
+            else {
+                return;
+            }
+            break;
+        }
+
+        case CALL:
+        case CALL_BUILTIN_O:
+        case CALL_BUILTIN_FAST: {
+            if (arg != 1 || sp < 3) return;
+            if (stk[sp - 3].kind != SV_INTR_SQRT || stk[sp - 2].kind != SV_NULL) return;
+            SymVal av = stk[sp - 1];
+            sp -= 3;
+            if (av.kind == SV_NB_D2) {
+                memset(&stk[sp], 0, sizeof(SymVal));
+                stk[sp++].kind = SV_NB_SQRT;
+            }
+            else if (av.kind == SV_LOAD || av.kind == SV_SQRT_ARG) {
+                if (jc->conts[av.c0].buf_fmt != AJ_BUF_F64) return;
+                memset(&stk[sp], 0, sizeof(SymVal));
+                stk[sp].kind = SV_SQRT_RES;
+                stk[sp].c0 = av.c0;
+                stk[sp].b0 = av.b0;
+                stk[sp].o0 = av.o0;
+                stk[sp].has_scalar = (av.kind == SV_SQRT_ARG) ? 1 : 0;
+                stk[sp].cf64 = av.cf64;
+                sp++;
+            }
+            else return;
+            break;
+        }
+
+        case BINARY_OP:
+        case BINARY_OP_ADD_INT:
+        case BINARY_OP_SUBTRACT_INT:
+        case BINARY_OP_ADD_FLOAT:
+        case BINARY_OP_SUBTRACT_FLOAT:
+        case BINARY_OP_MULTIPLY_FLOAT: {
+            if (sp < 2) return;
+            int bop = (arg >= 13) ? (arg - 13) : arg;
+            SymVal rhs = stk[sp - 1];
+            SymVal lhs = stk[sp - 2];
+            sp -= 2;
+            SymVal res;
+            memset(&res, 0, sizeof(res));
+
+            /* Affine index construction: base + iv, iv + base, iv +/- const */
+            if (bop == NB_ADD && lhs.kind == SV_INV_INT && rhs.kind == SV_IV) {
+                res.kind = SV_AFFINE; res.b0 = (int8_t)lhs.loc; res.o0 = 0;
+            }
+            else if (bop == NB_ADD && lhs.kind == SV_IV && rhs.kind == SV_INV_INT) {
+                res.kind = SV_AFFINE; res.b0 = (int8_t)rhs.loc; res.o0 = 0;
+            }
+            else if (bop == NB_ADD && lhs.kind == SV_IV && rhs.kind == SV_CONST_I64 &&
+                     rhs.ci64 >= -1048576 && rhs.ci64 <= 1048576)
+            {
+                res.kind = SV_AFFINE; res.b0 = -1; res.o0 = (int32_t)rhs.ci64;
+            }
+            else if (bop == NB_SUBTRACT && lhs.kind == SV_IV && rhs.kind == SV_CONST_I64 &&
+                     rhs.ci64 >= -1048576 && rhs.ci64 <= 1048576)
+            {
+                res.kind = SV_AFFINE; res.b0 = -1; res.o0 = (int32_t)(-rhs.ci64);
+            }
+            /* NBODY diff: xi - px[j] (f64, bare BCE) */
+            else if (bop == NB_SUBTRACT && lhs.kind == SV_INV_FLT && !lhs.scalar_is_const &&
+                     rhs.kind == SV_LOAD && rhs.b0 < 0 && rhs.o0 == 0 &&
+                     jc->conts[rhs.c0].buf_fmt == AJ_BUF_F64)
+            {
+                /* Disambiguate NBODY `xi - px[j]` (stored to dx/dy/dz) vs BINOP `scalar - A[j]`
+                 * (stored directly into C[j]) by inspecting the next opcode. */
+                int npc = pc + sz;
+                if (npc < back_pc && (bc[npc].op.code == STORE_FAST || bc[npc].op.code == STORE_FAST_LOAD_FAST)) {
+                    res.kind = SV_NB_DIFF;
+                    res.loc = lhs.loc;
+                    res.c0 = rhs.c0;
+                }
+                else {
+                    res.kind = SV_BINOP_VAL;
+                    res.c0 = rhs.c0; res.b0 = rhs.b0; res.o0 = rhs.o0;
+                    res.has_scalar = 1; res.scalar_is_const = 0; res.scalar_local = lhs.loc;
+                    res.scalar_on_left = 1; res.acc_op = NB_SUBTRACT;
+                }
+            }
+            /* NBODY dx*dx, dx^2+dy^2, +dz^2, +eps, 1.0/sqrt, energy+=term */
+            else if (bop == NB_MULTIPLY && lhs.kind == SV_NB_DIFF_LOC && rhs.kind == SV_NB_DIFF_LOC &&
+                     lhs.nb_axis == rhs.nb_axis)
+            {
+                res.kind = SV_NB_SQ; res.nb_axis = lhs.nb_axis;
+            }
+            else if (bop == NB_ADD && lhs.kind == SV_NB_SQ && rhs.kind == SV_NB_SQ &&
+                     lhs.nb_axis == 0 && rhs.nb_axis == 1)
+            {
+                res.kind = SV_NB_SUM2;
+            }
+            else if (bop == NB_ADD && lhs.kind == SV_NB_SUM2 && rhs.kind == SV_NB_SQ && rhs.nb_axis == 2) {
+                res.kind = SV_NB_SUM3;
+            }
+            else if (bop == NB_ADD && lhs.kind == SV_NB_SUM3 && rhs.kind == SV_INV_FLT && rhs.scalar_is_const) {
+                res.kind = SV_NB_D2; nb_eps = rhs.cf64;
+            }
+            else if (bop == NB_TRUE_DIVIDE && lhs.kind == SV_INV_FLT && lhs.scalar_is_const &&
+                     lhs.cf64 == 1.0 && rhs.kind == SV_NB_SQRT)
+            {
+                res.kind = SV_NB_RECIP;
+            }
+            else if (bop == NB_ADD && lhs.kind == SV_ACC_FLT && rhs.kind == SV_NB_RECIP) {
+                res.kind = SV_NB_ACC; res.loc = lhs.loc;
+            }
+            /* SQRT reduction: a[i] + const -> math.sqrt -> s += sqrt(...) */
+            else if (bop == NB_ADD && lhs.kind == SV_ACC_FLT && rhs.kind == SV_SQRT_RES) {
+                res.kind = SV_SQRT_ACC;
+                res.loc = lhs.loc;
+                res.c0 = rhs.c0; res.b0 = rhs.b0; res.o0 = rhs.o0;
+                res.has_scalar = rhs.has_scalar; res.cf64 = rhs.cf64;
+            }
+            /* Scaled load: scalar * B[idx] or B[idx] * scalar */
+            else if (bop == NB_MULTIPLY && lhs.kind == SV_INV_FLT && rhs.kind == SV_LOAD) {
+                res.kind = SV_SCALED_LOAD;
+                res.c0 = rhs.c0; res.b0 = rhs.b0; res.o0 = rhs.o0;
+                res.has_scalar = 1; res.scalar_is_const = lhs.scalar_is_const;
+                res.scalar_local = lhs.loc; res.cf64 = lhs.cf64; res.scalar_on_left = 1;
+            }
+            else if (bop == NB_MULTIPLY && lhs.kind == SV_LOAD && rhs.kind == SV_INV_FLT) {
+                res.kind = SV_SCALED_LOAD;
+                res.c0 = lhs.c0; res.b0 = lhs.b0; res.o0 = lhs.o0;
+                res.has_scalar = 1; res.scalar_is_const = rhs.scalar_is_const;
+                res.scalar_local = rhs.loc; res.cf64 = rhs.cf64; res.scalar_on_left = 0;
+            }
+            /* SAXPY: C[idx] op= (scalar * B[idx]) */
+            else if ((bop == NB_ADD || bop == NB_SUBTRACT) &&
+                     lhs.kind == SV_LOAD && rhs.kind == SV_SCALED_LOAD)
+            {
+                res.kind = SV_SAXPY_VAL;
+                res.c0 = lhs.c0; res.b0 = lhs.b0; res.o0 = lhs.o0;
+                res.has_src0 = 1;
+                res.c1 = rhs.c0; res.b1 = rhs.b0; res.o1 = rhs.o0;
+                res.has_scalar = 1; res.scalar_is_const = rhs.scalar_is_const;
+                res.scalar_local = rhs.scalar_local; res.cf64 = rhs.cf64;
+                res.scalar_on_left = rhs.scalar_on_left;
+                res.acc_op = (uint8_t)bop;
+            }
+            /* C[idx] op B[idx] -> either SAXPY (if stored to C) or BINOP (if stored to D) */
+            else if ((bop == NB_ADD || bop == NB_SUBTRACT || bop == NB_MULTIPLY) &&
+                     lhs.kind == SV_LOAD && rhs.kind == SV_LOAD)
+            {
+                /* If stack below has [CONT, AFFINE] matching lhs (from C[i] += B[i]), mark SAXPY, else BINOP */
+                if (sp >= 2 && stk[sp - 2].kind == SV_CONT && stk[sp - 2].c0 == lhs.c0 &&
+                    ((stk[sp - 1].kind == SV_IV && lhs.b0 < 0 && lhs.o0 == 0) ||
+                     (stk[sp - 1].kind == SV_AFFINE && stk[sp - 1].b0 == lhs.b0 && stk[sp - 1].o0 == lhs.o0)))
+                {
+                    res.kind = SV_SAXPY_VAL;
+                    res.c0 = lhs.c0; res.b0 = lhs.b0; res.o0 = lhs.o0;
+                    res.has_src0 = 1;
+                    res.c1 = rhs.c0; res.b1 = rhs.b0; res.o1 = rhs.o0;
+                    res.has_scalar = 0;
+                    res.acc_op = (uint8_t)bop;
+                }
+                else {
+                    res.kind = SV_BINOP_VAL;
+                    res.c0 = lhs.c0; res.b0 = lhs.b0; res.o0 = lhs.o0;
+                    res.has_src1 = 1;
+                    res.c1 = rhs.c0; res.b1 = rhs.b0; res.o1 = rhs.o0;
+                    res.acc_op = (uint8_t)bop;
+                }
+            }
+            /* LOAD op scalar (could be SQRT arg, SAXPY C[i] += scalar, or BINOP C[i] = A[i] + scalar) */
+            else if ((bop == NB_ADD || bop == NB_SUBTRACT || bop == NB_MULTIPLY) &&
+                     lhs.kind == SV_LOAD && rhs.kind == SV_INV_FLT)
+            {
+                if (bop == NB_ADD && rhs.scalar_is_const && sp >= 2 &&
+                    stk[sp - 2].kind == SV_INTR_SQRT && stk[sp - 1].kind == SV_NULL)
+                {
+                    res.kind = SV_SQRT_ARG;
+                    res.c0 = lhs.c0; res.b0 = lhs.b0; res.o0 = lhs.o0;
+                    res.cf64 = rhs.cf64;
+                }
+                else if (sp >= 2 && stk[sp - 2].kind == SV_CONT && stk[sp - 2].c0 == lhs.c0 &&
+                         ((stk[sp - 1].kind == SV_IV && lhs.b0 < 0 && lhs.o0 == 0) ||
+                          (stk[sp - 1].kind == SV_AFFINE && stk[sp - 1].b0 == lhs.b0 && stk[sp - 1].o0 == lhs.o0)))
+                {
+                    res.kind = SV_SAXPY_VAL;
+                    res.c0 = lhs.c0; res.b0 = lhs.b0; res.o0 = lhs.o0;
+                    res.has_src0 = 0;
+                    res.has_scalar = 1; res.scalar_is_const = rhs.scalar_is_const;
+                    res.scalar_local = rhs.loc; res.cf64 = rhs.cf64;
+                    res.acc_op = (uint8_t)bop;
+                }
+                else {
+                    res.kind = SV_BINOP_VAL;
+                    res.c0 = lhs.c0; res.b0 = lhs.b0; res.o0 = lhs.o0;
+                    res.has_scalar = 1; res.scalar_is_const = rhs.scalar_is_const;
+                    res.scalar_local = rhs.loc; res.cf64 = rhs.cf64;
+                    res.scalar_on_left = 0;
+                    res.acc_op = (uint8_t)bop;
+                }
+            }
+            /* scalar op LOAD (BINOP C[i] = scalar + A[i] or scalar - A[i]) */
+            else if ((bop == NB_ADD || bop == NB_SUBTRACT) &&
+                     lhs.kind == SV_INV_FLT && rhs.kind == SV_LOAD)
+            {
+                res.kind = SV_BINOP_VAL;
+                res.c0 = rhs.c0; res.b0 = rhs.b0; res.o0 = rhs.o0;
+                res.has_scalar = 1; res.scalar_is_const = lhs.scalar_is_const;
+                res.scalar_local = lhs.loc; res.cf64 = lhs.cf64;
+                res.scalar_on_left = 1;
+                res.acc_op = (uint8_t)bop;
+            }
+            else {
+                return;
+            }
+            stk[sp++] = res;
+            break;
+        }
+
+        default:
+            return;
+        }
+        pc += sz;
+    }
+
+    if (iv_stored && sp == 0 && cand.kind != AJ_VEC_NONE) {
+        *out = cand;
+    }
+}
+
+/* Helper: load 4 elements from ptr+off (as two float64x2 vectors qa, qb), widening f32->f64 if needed. */
+static inline void
+a_vec_load4d(Arm64Asm *a, uint8_t bfmt, int qa, int qb, int qtmp, int ptr_reg, int elem_off)
+{
+    if (bfmt == AJ_BUF_F64) {
+        a_ldp_q_off(a, qa, qb, ptr_reg, elem_off * 8);
+    }
+    else {
+        a_ldr_q(a, qtmp, ptr_reg, (size_t)(elem_off * 4));
+        a_fcvtl_2d(a, qa, qtmp);
+        a_fcvtl2_2d(a, qb, qtmp);
+    }
+}
+
+/* Helper: store 4 doubles from qa, qb to ptr+off, narrowing f64->f32 if needed. */
+static inline void
+a_vec_store4d(Arm64Asm *a, uint8_t bfmt, int qa, int qb, int qtmp, int ptr_reg, int elem_off)
+{
+    if (bfmt == AJ_BUF_F64) {
+        a_stp_q_off(a, qa, qb, ptr_reg, elem_off * 8);
+    }
+    else {
+        a_fcvtn_2s(a, qtmp, qa);
+        a_fcvtn2_4s(a, qtmp, qb);
+        a_str_q(a, qtmp, ptr_reg, (size_t)(elem_off * 4));
+    }
+}
+
+static inline void
+a_vec_arith_2d(Arm64Asm *a, uint8_t op, int vd, int vn, int vm)
+{
+    if (op == NB_ADD) a_fadd_2d(a, vd, vn, vm);
+    else if (op == NB_SUBTRACT) a_fsub_2d(a, vd, vn, vm);
+    else a_fmul_2d(a, vd, vn, vm);
+}
+
+/* Helper: compute base_ptr + (base_local + const_off + x0) * elem_size into dst_reg. */
+static void
+a_vec_init_ptr(Arm64Asm *a, const AngeloJitCode *jc, uint8_t ci, int8_t base_loc,
+               int32_t const_off, int dst_reg)
+{
+    const AJContSpec *cs = &jc->conts[ci];
+    uint32_t sh = (cs->buf_fmt == AJ_BUF_F64) ? 3U : 2U;
+    if (cs->base_reg >= 0) {
+        a_mov(a, dst_reg, cs->base_reg);
+    }
+    else {
+        a_ldr(a, dst_reg, X_CTX, offsetof(AngeloJitCtx, cont_items) + (size_t)ci * 8U);
+    }
+    if (base_loc >= 0) {
+        a_load_local(a, jc, base_loc, X_TMP0);
+        a_add(a, X_TMP0, X_TMP0, 0); /* base + start (no overflow: proven by BCE!) */
+    }
+    else {
+        a_mov(a, X_TMP0, 0);
+    }
+    if (const_off > 0 && const_off < 4096) {
+        a_add_imm(a, X_TMP0, X_TMP0, (uint32_t)const_off);
+    }
+    else if (const_off < 0 && const_off > -4096) {
+        a_sub_imm(a, X_TMP0, X_TMP0, (uint32_t)(-const_off));
+    }
+    else if (const_off != 0) {
+        a_mov_imm64(a, X_TMP1, (int64_t)const_off);
+        a_add(a, X_TMP0, X_TMP0, X_TMP1);
+    }
+    a_add_lsl(a, dst_reg, dst_reg, X_TMP0, sh);
+}
+
+/* Helper: emit exact byte-range overlap check between dst_reg (c_shift) and src_reg (s_shift).
+ * Allows dst_reg == src_reg ONLY when c_shift == s_shift (same-lane in-place update!).
+ * On any partial overlap, records skip branch in *sk_fail_out (patched by caller to skip_vec). */
+static void
+a_vec_emit_overlap_guard(Arm64Asm *a, int dst_reg, uint32_t c_shift,
+                         int src_reg, uint32_t s_shift,
+                         int *sk_fail1_out, int *sk_fail2_out)
+{
+    a_lsl_imm(a, X_TMP0, 2, c_shift); /* c_bytes = rem << c_shift */
+    a_lsl_imm(a, X_TMP1, 2, s_shift); /* s_bytes = rem << s_shift */
+    int sk_same = -1;
+    if (c_shift == s_shift) {
+        a_cmp(a, dst_reg, src_reg);
+        sk_same = a_skip_begin(a); /* B.EQ safe_ok */
+    }
+    a_cmp(a, dst_reg, src_reg);
+    int sk_dst_ge = a_skip_begin(a); /* B.HS check_dst_ge */
+    /* dst < src: require src - dst >= c_bytes */
+    a_sub(a, X_TMP2, src_reg, dst_reg);
+    a_cmp(a, X_TMP2, X_TMP0);
+    *sk_fail1_out = a_skip_begin(a); /* B.LO skip_vec */
+    int sk_done = a_skip_begin(a);   /* B safe_ok */
+    /* dst >= src: require dst - src >= s_bytes */
+    a_skip_end_bcond(a, sk_dst_ge, CC_HS);
+    a_sub(a, X_TMP2, dst_reg, src_reg);
+    a_cmp(a, X_TMP2, X_TMP1);
+    *sk_fail2_out = a_skip_begin(a); /* B.LO skip_vec */
+    a_skip_end_b(a, sk_done);
+    if (sk_same >= 0) a_skip_end_bcond(a, sk_same, CC_EQ);
+}
+
+/* Emit bit-exact NEON vectorized pre-loop for BOTH inner (lid >= 0) and outer (lid < 0)
+ * FOR_ITER_RANGE loops. Falls straight through to the scalar header for remainder or overlap. */
+static void
+a_emit_vec_preloop(Arm64Asm *a, const AngeloJitCode *jc, const AJVecSpec *v, int lid)
+{
+    if (v->kind == AJ_VEC_NONE) return;
+    uint8_t iv = (lid < 0) ? jc->outer_iv_local : jc->inner_loops[lid].iv_local;
+    if (iv == 0xFF) return;
+    int d = (lid >= 0) ? (int)jc->inner_loops[lid].depth : 0;
+    int deopt_hdr_lbl = (lid < 0) ? LBL_DEOPT_HEADER : LBL_INNER_HDR_DEOPT(lid);
+
+    if (v->kind == AJ_VEC_NBODY) {
+        int acc_pin = jc->local_reg[v->aux_locals[6]];
+        if (acc_pin < 0) return;
+    }
+    else if (v->kind == AJ_VEC_SQRT) {
+        int acc_pin = jc->local_reg[v->aux_locals[0]];
+        if (acc_pin < 0) return;
+    }
+
+    /* Load loop state into x0=start, x1=step, x2=rem, x6=orig_start */
+    if (lid >= 0) {
+        a_ldr(a, 0, X_CTX, offsetof(AngeloJitCtx, inner_start) + (size_t)d * 8U);
+        a_ldr(a, 1, X_CTX, offsetof(AngeloJitCtx, inner_step)  + (size_t)d * 8U);
+        a_ldr(a, 2, X_CTX, offsetof(AngeloJitCtx, inner_len)   + (size_t)d * 8U);
+    }
+    else {
+        a_mov(a, 0, X_RSTA);
+        a_mov(a, 1, X_RSTP);
+        a_mov(a, 2, X_RLEN);
+    }
+    a_mov(a, 6, 0); /* x6 = orig_start */
+
+    /* Require step == 1 and rem >= min_lanes */
+    int all_f64 = 1;
+    if (v->kind == AJ_VEC_SAXPY || v->kind == AJ_VEC_BINOP) {
+        if (jc->conts[v->dst_cont].buf_fmt != AJ_BUF_F64) all_f64 = 0;
+        if (v->has_src0 && jc->conts[v->src0_cont].buf_fmt != AJ_BUF_F64) all_f64 = 0;
+        if (v->has_src1 && jc->conts[v->src1_cont].buf_fmt != AJ_BUF_F64) all_f64 = 0;
+    }
+    int min_lanes = (v->kind == AJ_VEC_SQRT) ? 4 : (all_f64 ? 2 : 4);
+    a_cmp_imm(a, 1, 1);
+    int sk_not_unit = a_skip_begin(a);
+    a_cmp_imm(a, 2, (uint32_t)min_lanes);
+    int sk_too_short = a_skip_begin(a);
+
+    int sk_ov[4] = { -1, -1, -1, -1 };
+    int sk_deopt_list[2] = { -1, -1 };
+    int n_deopts = 0;
+    int sk_early_exit[6] = { -1, -1, -1, -1, -1, -1 };
+    int n_early = 0;
+
+    if (v->kind == AJ_VEC_SAXPY || v->kind == AJ_VEC_BINOP) {
+        uint8_t c_fmt = jc->conts[v->dst_cont].buf_fmt;
+        uint32_t c_sh = (c_fmt == AJ_BUF_F64) ? 3U : 2U;
+        a_vec_init_ptr(a, jc, v->dst_cont, v->dst_base_local, v->dst_const_off, 3);
+        if (v->has_src0) {
+            uint8_t s0_fmt = jc->conts[v->src0_cont].buf_fmt;
+            uint32_t s0_sh = (s0_fmt == AJ_BUF_F64) ? 3U : 2U;
+            a_vec_init_ptr(a, jc, v->src0_cont, v->src0_base_local, v->src0_const_off, 4);
+            a_vec_emit_overlap_guard(a, 3, c_sh, 4, s0_sh, &sk_ov[0], &sk_ov[1]);
+        }
+        if (v->has_src1) {
+            uint8_t s1_fmt = jc->conts[v->src1_cont].buf_fmt;
+            uint32_t s1_sh = (s1_fmt == AJ_BUF_F64) ? 3U : 2U;
+            a_vec_init_ptr(a, jc, v->src1_cont, v->src1_base_local, v->src1_const_off, 5);
+            a_vec_emit_overlap_guard(a, 3, c_sh, 5, s1_sh, &sk_ov[2], &sk_ov[3]);
+        }
+        if (v->has_scalar) {
+            if (v->scalar_is_const) a_mov_f64(a, 24, v->scalar_const);
+            else a_load_local(a, jc, v->scalar_local, 24);
+            a_dup_2d_lane0(a, 24, 24); /* V24.2D = [scalar, scalar] */
+        }
+
+        if (all_f64) {
+            /* 8-wide (4x float64x2 = 64 bytes/iter) main NEON loop! */
+            int l8 = a->len;
+            a_cmp_imm(a, 2, 8);
+            int sk_l8_done = a_skip_begin(a);
+            a_subs_imm(a, X_TICK, X_TICK, 8);
+            int sk_brk8 = a_skip_begin(a);
+            a_mov_imm64(a, X_TICK, AJ_BREAKER_PERIOD);
+            a_ldr(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, eval_breaker_ptr));
+            a_ldr(a, X_TMP0, X_TMP0, 0);
+            a_ldr(a, X_TMP1, X_CTX, offsetof(AngeloJitCtx, expected_instr_ver));
+            a_cmp(a, X_TMP0, X_TMP1);
+            sk_deopt_list[n_deopts++] = a_skip_begin(a); /* B.NE vec_deopt */
+            a_skip_end_bcond(a, sk_brk8, CC_GT);
+
+            if (v->kind == AJ_VEC_SAXPY) {
+                a_ldp_q_off(a, 4, 5, 3, 0);
+                a_ldp_q_off(a, 6, 7, 3, 32);
+                if (v->has_src0) {
+                    a_ldp_q_off(a, 0, 1, 4, 0);
+                    a_ldp_q_off(a, 2, 3, 4, 32);
+                    if (v->has_scalar) {
+                        for (int q = 0; q < 4; q++) {
+                            if (v->scalar_on_left) a_fmul_2d(a, q, 24, q);
+                            else a_fmul_2d(a, q, q, 24);
+                        }
+                    }
+                    for (int q = 0; q < 4; q++) a_vec_arith_2d(a, v->acc_op, 4 + q, 4 + q, q);
+                    a_add_imm(a, 4, 4, 64);
+                }
+                else {
+                    for (int q = 0; q < 4; q++) a_vec_arith_2d(a, v->acc_op, 4 + q, 4 + q, 24);
+                }
+                a_stp_q_off(a, 4, 5, 3, 0);
+                a_stp_q_off(a, 6, 7, 3, 32);
+            }
+            else { /* AJ_VEC_BINOP */
+                a_ldp_q_off(a, 0, 1, 4, 0);
+                a_ldp_q_off(a, 2, 3, 4, 32);
+                a_add_imm(a, 4, 4, 64);
+                if (v->has_src1) {
+                    a_ldp_q_off(a, 4, 5, 5, 0);
+                    a_ldp_q_off(a, 6, 7, 5, 32);
+                    a_add_imm(a, 5, 5, 64);
+                    for (int q = 0; q < 4; q++) a_vec_arith_2d(a, v->acc_op, q, q, 4 + q);
+                }
+                else {
+                    for (int q = 0; q < 4; q++) {
+                        if (v->scalar_on_left) a_vec_arith_2d(a, v->acc_op, q, 24, q);
+                        else a_vec_arith_2d(a, v->acc_op, q, q, 24);
+                    }
+                }
+                a_stp_q_off(a, 0, 1, 3, 0);
+                a_stp_q_off(a, 2, 3, 3, 32);
+            }
+            a_add_imm(a, 3, 3, 64);
+            a_add_imm(a, 0, 0, 8);
+            a_sub_imm(a, 2, 2, 8);
+            int rel8 = l8 - a->len;
+            a_emit(a, 0x14000000U | ((uint32_t)rel8 & 0x03FFFFFFU));
+            a_skip_end_bcond(a, sk_l8_done, CC_LT);
+
+            /* 2-wide float64x2 tail (0..3 iterations) */
+            int l2 = a->len;
+            a_cmp_imm(a, 2, 2);
+            int sk_l2_done = a_skip_begin(a);
+            if (v->kind == AJ_VEC_SAXPY) {
+                a_ldr_q(a, 4, 3, 0);
+                if (v->has_src0) {
+                    a_ldr_q(a, 0, 4, 0);
+                    if (v->has_scalar) {
+                        if (v->scalar_on_left) a_fmul_2d(a, 0, 24, 0);
+                        else a_fmul_2d(a, 0, 0, 24);
+                    }
+                    a_vec_arith_2d(a, v->acc_op, 4, 4, 0);
+                    a_add_imm(a, 4, 4, 16);
+                }
+                else {
+                    a_vec_arith_2d(a, v->acc_op, 4, 4, 24);
+                }
+                a_str_q(a, 4, 3, 0);
+            }
+            else {
+                a_ldr_q(a, 0, 4, 0);
+                a_add_imm(a, 4, 4, 16);
+                if (v->has_src1) {
+                    a_ldr_q(a, 4, 5, 0);
+                    a_add_imm(a, 5, 5, 16);
+                    a_vec_arith_2d(a, v->acc_op, 0, 0, 4);
+                }
+                else {
+                    if (v->scalar_on_left) a_vec_arith_2d(a, v->acc_op, 0, 24, 0);
+                    else a_vec_arith_2d(a, v->acc_op, 0, 0, 24);
+                }
+                a_str_q(a, 0, 3, 0);
+            }
+            a_add_imm(a, 3, 3, 16);
+            a_add_imm(a, 0, 0, 2);
+            a_sub_imm(a, 2, 2, 2);
+            a_sub_imm(a, X_TICK, X_TICK, 2);
+            int rel2 = l2 - a->len;
+            a_emit(a, 0x14000000U | ((uint32_t)rel2 & 0x03FFFFFFU));
+            a_skip_end_bcond(a, sk_l2_done, CC_LT);
+        }
+        else {
+            /* 4-wide exact float64-intermediate NEON loop for float32 (or mixed f32/f64)! */
+            uint8_t s0_fmt = v->has_src0 ? jc->conts[v->src0_cont].buf_fmt : AJ_BUF_F64;
+            uint8_t s1_fmt = v->has_src1 ? jc->conts[v->src1_cont].buf_fmt : AJ_BUF_F64;
+            uint32_t c_step  = (c_fmt == AJ_BUF_F64) ? 32U : 16U;
+            uint32_t s0_step = (s0_fmt == AJ_BUF_F64) ? 32U : 16U;
+            uint32_t s1_step = (s1_fmt == AJ_BUF_F64) ? 32U : 16U;
+
+            int l4 = a->len;
+            a_cmp_imm(a, 2, 4);
+            int sk_l4_done = a_skip_begin(a);
+            a_subs_imm(a, X_TICK, X_TICK, 4);
+            int sk_brk4 = a_skip_begin(a);
+            a_mov_imm64(a, X_TICK, AJ_BREAKER_PERIOD);
+            a_ldr(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, eval_breaker_ptr));
+            a_ldr(a, X_TMP0, X_TMP0, 0);
+            a_ldr(a, X_TMP1, X_CTX, offsetof(AngeloJitCtx, expected_instr_ver));
+            a_cmp(a, X_TMP0, X_TMP1);
+            sk_deopt_list[n_deopts++] = a_skip_begin(a); /* B.NE vec_deopt */
+            a_skip_end_bcond(a, sk_brk4, CC_GT);
+
+            if (v->kind == AJ_VEC_SAXPY) {
+                a_vec_load4d(a, c_fmt, 4, 5, 16, 3, 0);
+                if (v->has_src0) {
+                    a_vec_load4d(a, s0_fmt, 0, 1, 17, 4, 0);
+                    if (v->has_scalar) {
+                        if (v->scalar_on_left) { a_fmul_2d(a, 0, 24, 0); a_fmul_2d(a, 1, 24, 1); }
+                        else { a_fmul_2d(a, 0, 0, 24); a_fmul_2d(a, 1, 1, 24); }
+                    }
+                    a_vec_arith_2d(a, v->acc_op, 4, 4, 0);
+                    a_vec_arith_2d(a, v->acc_op, 5, 5, 1);
+                    a_add_imm(a, 4, 4, s0_step);
+                }
+                else {
+                    a_vec_arith_2d(a, v->acc_op, 4, 4, 24);
+                    a_vec_arith_2d(a, v->acc_op, 5, 5, 24);
+                }
+                a_vec_store4d(a, c_fmt, 4, 5, 16, 3, 0);
+            }
+            else {
+                a_vec_load4d(a, s0_fmt, 0, 1, 16, 4, 0);
+                a_add_imm(a, 4, 4, s0_step);
+                if (v->has_src1) {
+                    a_vec_load4d(a, s1_fmt, 4, 5, 17, 5, 0);
+                    a_add_imm(a, 5, 5, s1_step);
+                    a_vec_arith_2d(a, v->acc_op, 0, 0, 4);
+                    a_vec_arith_2d(a, v->acc_op, 1, 1, 5);
+                }
+                else {
+                    if (v->scalar_on_left) {
+                        a_vec_arith_2d(a, v->acc_op, 0, 24, 0);
+                        a_vec_arith_2d(a, v->acc_op, 1, 24, 1);
+                    }
+                    else {
+                        a_vec_arith_2d(a, v->acc_op, 0, 0, 24);
+                        a_vec_arith_2d(a, v->acc_op, 1, 1, 24);
+                    }
+                }
+                a_vec_store4d(a, c_fmt, 0, 1, 16, 3, 0);
+            }
+            a_add_imm(a, 3, 3, c_step);
+            a_add_imm(a, 0, 0, 4);
+            a_sub_imm(a, 2, 2, 4);
+            int rel4 = l4 - a->len;
+            a_emit(a, 0x14000000U | ((uint32_t)rel4 & 0x03FFFFFFU));
+            a_skip_end_bcond(a, sk_l4_done, CC_LT);
+        }
+    }
+    else if (v->kind == AJ_VEC_NBODY) {
+        /* 4-wide (2x FSQRT.2D + 2x FDIV.2D) + 2-wide tail with EXACT left-to-right FADD! */
+        int acc_pin = jc->local_reg[v->aux_locals[6]];
+        a_vec_init_ptr(a, jc, v->src0_cont, -1, 0, 3);
+        a_vec_init_ptr(a, jc, v->src1_cont, -1, 0, 4);
+        a_vec_init_ptr(a, jc, v->src2_cont, -1, 0, 5);
+        a_load_local(a, jc, v->aux_locals[0], 20); a_dup_2d_lane0(a, 20, 20); /* V20 = xi */
+        a_load_local(a, jc, v->aux_locals[1], 21); a_dup_2d_lane0(a, 21, 21); /* V21 = yi */
+        a_load_local(a, jc, v->aux_locals[2], 22); a_dup_2d_lane0(a, 22, 22); /* V22 = zi */
+        a_mov_f64(a, 23, v->scalar_const);         a_dup_2d_lane0(a, 23, 23); /* V23 = eps */
+        a_mov_f64(a, 24, 1.0);                     a_dup_2d_lane0(a, 24, 24); /* V24 = 1.0 */
+
+        /* 4-wide main loop */
+        int l4 = a->len;
+        a_cmp_imm(a, 2, 4);
+        int sk_l4_done = a_skip_begin(a);
+        a_subs_imm(a, X_TICK, X_TICK, 4);
+        int sk_brk4 = a_skip_begin(a);
+        a_mov_imm64(a, X_TICK, AJ_BREAKER_PERIOD);
+        a_ldr(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, eval_breaker_ptr));
+        a_ldr(a, X_TMP0, X_TMP0, 0);
+        a_ldr(a, X_TMP1, X_CTX, offsetof(AngeloJitCtx, expected_instr_ver));
+        a_cmp(a, X_TMP0, X_TMP1);
+        sk_deopt_list[n_deopts++] = a_skip_begin(a); /* B.NE vec_deopt */
+        a_skip_end_bcond(a, sk_brk4, CC_GT);
+
+        a_ldp_q_off(a, 0, 1, 3, 0);
+        a_ldp_q_off(a, 2, 3, 4, 0);
+        a_ldp_q_off(a, 4, 5, 5, 0);
+        /* dx01->V16, dx23->V17; dy01->V18, dy23->V19; dz01->V6, dz23->V7 */
+        a_fsub_2d(a, 16, 20, 0); a_fsub_2d(a, 17, 20, 1);
+        a_fsub_2d(a, 18, 21, 2); a_fsub_2d(a, 19, 21, 3);
+        a_fsub_2d(a, 6,  22, 4); a_fsub_2d(a, 7,  22, 5);
+        /* Exact left-to-right d2 = ((dx*dx + dy*dy) + dz*dz) + eps (ZERO auto-FMA!) */
+        a_fmul_2d(a, 0, 16, 16); a_fmul_2d(a, 2, 18, 18); a_fadd_2d(a, 0, 0, 2);
+        a_fmul_2d(a, 4, 6,  6);  a_fadd_2d(a, 0, 0, 4);   a_fadd_2d(a, 0, 0, 23);
+        a_fmul_2d(a, 1, 17, 17); a_fmul_2d(a, 3, 19, 19); a_fadd_2d(a, 1, 1, 3);
+        a_fmul_2d(a, 5, 7,  7);  a_fadd_2d(a, 1, 1, 5);   a_fadd_2d(a, 1, 1, 23);
+        /* Guard d2 < 0.0 on any of the 4 lanes -> fall back to scalar BEFORE committing! */
+        a_fcmlt0_2d(a, 2, 0); a_fcmlt0_2d(a, 3, 1);
+        a_orr_16b(a, 2, 2, 3); a_umaxp_4s(a, 2, 2, 2);
+        a_fmov_xd(a, X_TMP0, 2);
+        sk_early_exit[n_early++] = a_skip_begin(a); /* CBNZ X_TMP0, vec_done */
+        a_fsqrt_2d(a, 0, 0); a_fsqrt_2d(a, 1, 1);
+        /* Guard sqrt(d2) == 0.0 on any of the 4 lanes */
+        a_fcmeq0_2d(a, 2, 0); a_fcmeq0_2d(a, 3, 1);
+        a_orr_16b(a, 2, 2, 3); a_umaxp_4s(a, 2, 2, 2);
+        a_fmov_xd(a, X_TMP0, 2);
+        sk_early_exit[n_early++] = a_skip_begin(a); /* CBNZ X_TMP0, vec_done */
+        a_fdiv_2d(a, 0, 24, 0); a_fdiv_2d(a, 1, 24, 1);
+        /* Stash lane 1 of dx23/dy23/dz23 into D25/D26/D27 for exact final locals! */
+        a_dup_d_lane1(a, 25, 17);
+        a_dup_d_lane1(a, 26, 19);
+        a_dup_d_lane1(a, 27, 7);
+        /* EXACT left-to-right IEEE-754 scalar FADD */
+        a_dup_d_lane1(a, 2, 0);
+        a_dup_d_lane1(a, 3, 1);
+        a_fadd(a, acc_pin, acc_pin, 0);
+        a_fadd(a, acc_pin, acc_pin, 2);
+        a_fadd(a, acc_pin, acc_pin, 1);
+        a_fadd(a, acc_pin, acc_pin, 3);
+        a_add_imm(a, 3, 3, 32);
+        a_add_imm(a, 4, 4, 32);
+        a_add_imm(a, 5, 5, 32);
+        a_add_imm(a, 0, 0, 4);
+        a_sub_imm(a, 2, 2, 4);
+        int rel4 = l4 - a->len;
+        a_emit(a, 0x14000000U | ((uint32_t)rel4 & 0x03FFFFFFU));
+        a_skip_end_bcond(a, sk_l4_done, CC_LT);
+
+        /* 2-wide tail */
+        a_cmp_imm(a, 2, 2);
+        int sk_l2_done = a_skip_begin(a);
+        a_ldr_q(a, 0, 3, 0); a_ldr_q(a, 2, 4, 0); a_ldr_q(a, 4, 5, 0);
+        a_fsub_2d(a, 16, 20, 0); a_fsub_2d(a, 18, 21, 2); a_fsub_2d(a, 6, 22, 4);
+        a_fmul_2d(a, 0, 16, 16); a_fmul_2d(a, 2, 18, 18); a_fadd_2d(a, 0, 0, 2);
+        a_fmul_2d(a, 4, 6,  6);  a_fadd_2d(a, 0, 0, 4);   a_fadd_2d(a, 0, 0, 23);
+        a_fcmlt0_2d(a, 2, 0); a_umaxp_4s(a, 2, 2, 2); a_fmov_xd(a, X_TMP0, 2);
+        sk_early_exit[n_early++] = a_skip_begin(a);
+        a_fsqrt_2d(a, 0, 0);
+        a_fcmeq0_2d(a, 2, 0); a_umaxp_4s(a, 2, 2, 2); a_fmov_xd(a, X_TMP0, 2);
+        sk_early_exit[n_early++] = a_skip_begin(a);
+        a_fdiv_2d(a, 0, 24, 0);
+        a_dup_d_lane1(a, 25, 16);
+        a_dup_d_lane1(a, 26, 18);
+        a_dup_d_lane1(a, 27, 6);
+        a_dup_d_lane1(a, 2, 0);
+        a_fadd(a, acc_pin, acc_pin, 0);
+        a_fadd(a, acc_pin, acc_pin, 2);
+        a_add_imm(a, 0, 0, 2);
+        a_sub_imm(a, 2, 2, 2);
+        a_sub_imm(a, X_TICK, X_TICK, 2);
+        a_skip_end_bcond(a, sk_l2_done, CC_LT);
+    }
+    else if (v->kind == AJ_VEC_SQRT) {
+        /* 4-wide (2x FSQRT.2D) main loop (remaining 1..3 elements fall through to scalar header)
+         * with EXACT left-to-right IEEE-754 FADD! */
+        int acc_pin = jc->local_reg[v->aux_locals[0]];
+        a_vec_init_ptr(a, jc, v->src0_cont, v->src0_base_local, v->src0_const_off, 3);
+        if (v->has_scalar) {
+            a_mov_f64(a, 23, v->scalar_const);
+            a_dup_2d_lane0(a, 23, 23);
+        }
+        int l4 = a->len;
+        a_cmp_imm(a, 2, 4);
+        int sk_l4_done = a_skip_begin(a);
+        a_subs_imm(a, X_TICK, X_TICK, 4);
+        int sk_brk4 = a_skip_begin(a);
+        a_mov_imm64(a, X_TICK, AJ_BREAKER_PERIOD);
+        a_ldr(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, eval_breaker_ptr));
+        a_ldr(a, X_TMP0, X_TMP0, 0);
+        a_ldr(a, X_TMP1, X_CTX, offsetof(AngeloJitCtx, expected_instr_ver));
+        a_cmp(a, X_TMP0, X_TMP1);
+        sk_deopt_list[n_deopts++] = a_skip_begin(a); /* B.NE vec_deopt */
+        a_skip_end_bcond(a, sk_brk4, CC_GT);
+
+        a_ldp_q_off(a, 0, 1, 3, 0);
+        if (v->has_scalar) {
+            a_fadd_2d(a, 0, 0, 23);
+            a_fadd_2d(a, 1, 1, 23);
+        }
+        a_fcmlt0_2d(a, 2, 0); a_fcmlt0_2d(a, 3, 1);
+        a_orr_16b(a, 2, 2, 3); a_umaxp_4s(a, 2, 2, 2);
+        a_fmov_xd(a, X_TMP0, 2);
+        sk_early_exit[n_early++] = a_skip_begin(a); /* CBNZ X_TMP0, vec_done */
+        a_fsqrt_2d(a, 0, 0);
+        a_fsqrt_2d(a, 1, 1);
+        a_dup_d_lane1(a, 2, 0);
+        a_dup_d_lane1(a, 3, 1);
+        a_fadd(a, acc_pin, acc_pin, 0);
+        a_fadd(a, acc_pin, acc_pin, 2);
+        a_fadd(a, acc_pin, acc_pin, 1);
+        a_fadd(a, acc_pin, acc_pin, 3);
+        a_add_imm(a, 3, 3, 32);
+        a_add_imm(a, 0, 0, 4);
+        a_sub_imm(a, 2, 2, 4);
+        int rel4 = l4 - a->len;
+        a_emit(a, 0x14000000U | ((uint32_t)rel4 & 0x03FFFFFFU));
+        a_skip_end_bcond(a, sk_l4_done, CC_LT);
+    }
+
+    /* Common normal exit (vec_done): patch early-exit fault guards here */
+    for (int i = 0; i < n_early; i++) {
+        a_skip_end_cbnz(a, sk_early_exit[i], X_TMP0);
+    }
+    a_cmp(a, 0, 6);
+    int sk_no_wb = a_skip_begin(a);
+    a_sub_imm(a, X_TMP0, 0, 1);
+    a_store_local(a, jc, iv, X_TMP0);
+    if (v->kind == AJ_VEC_NBODY) {
+        a_store_local(a, jc, v->aux_locals[3], 25);
+        a_store_local(a, jc, v->aux_locals[4], 26);
+        a_store_local(a, jc, v->aux_locals[5], 27);
+    }
+    if (lid >= 0) {
+        a_str(a, 0, X_CTX, offsetof(AngeloJitCtx, inner_start) + (size_t)d * 8U);
+        a_str(a, 2, X_CTX, offsetof(AngeloJitCtx, inner_len)   + (size_t)d * 8U);
+    }
+    else {
+        a_mov(a, X_RSTA, 0);
+        a_mov(a, X_RLEN, 2);
+    }
+    a_skip_end_bcond(a, sk_no_wb, CC_EQ);
+    int sk_over_deopt = a_skip_begin(a);
+
+    /* Deopt stub (vec_deopt): write back completed progress before clean header deopt */
+    for (int i = 0; i < n_deopts; i++) {
+        a_skip_end_bcond(a, sk_deopt_list[i], CC_NE);
+    }
+    a_cmp(a, 0, 6);
+    int sk_d_no_wb = a_skip_begin(a);
+    a_sub_imm(a, X_TMP0, 0, 1);
+    a_store_local(a, jc, iv, X_TMP0);
+    if (v->kind == AJ_VEC_NBODY) {
+        a_store_local(a, jc, v->aux_locals[3], 25);
+        a_store_local(a, jc, v->aux_locals[4], 26);
+        a_store_local(a, jc, v->aux_locals[5], 27);
+    }
+    if (lid >= 0) {
+        a_str(a, 0, X_CTX, offsetof(AngeloJitCtx, inner_start) + (size_t)d * 8U);
+        a_str(a, 2, X_CTX, offsetof(AngeloJitCtx, inner_len)   + (size_t)d * 8U);
+    }
+    else {
+        a_mov(a, X_RSTA, 0);
+        a_mov(a, X_RLEN, 2);
+    }
+    a_skip_end_bcond(a, sk_d_no_wb, CC_EQ);
+    a_b(a, deopt_hdr_lbl);
+
+    /* Skip target (non-unit step, too short, or overlap -> fall straight to scalar header) */
+    a_skip_end_b(a, sk_over_deopt);
+    a_skip_end_bcond(a, sk_not_unit, CC_NE);
+    a_skip_end_bcond(a, sk_too_short, CC_LT);
+    for (int i = 0; i < 4; i++) {
+        if (sk_ov[i] >= 0) a_skip_end_bcond(a, sk_ov[i], CC_LO);
+    }
+}
+
+/* Detect general single-block pure-int64 ALU loops (both `while iv < lim:` with `iv += 1`
+ * and unit-step `for iv in range(...)`) eligible for 4x/8x unrolling + static range overflow
+ * elimination (`0 <= iv < 2^50`) + coalesced `eval_breaker`!
+ * MUST be called AFTER `aj_allocate_pins(jc)` so pinned `local_reg[]` are known. */
+static void
+aj_detect_pure_alu_unroll(const AngeloJitCode *jc, PyCodeObject *code,
+                          int hdr_pc, int back_end_pc,
+                          int is_for_range, uint8_t iv_local,
+                          int use_regs, uint8_t depth, int is_unit_step,
+                          AJPureAluSpec *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (jc->nslots != 0 || jc->nguards != 0 || jc->has_list_append) return;
+    if (is_for_range && !use_regs) return; /* only register-resident range loops */
+
+    _Py_CODEUNIT *bc = _PyCode_CODE(code);
+    int code_len = (int)Py_SIZE(code);
+    int pcs[128];
+    int n = 0;
+    for (int pc = hdr_pc; pc < back_end_pc; ) {
+        if (n >= 128) return;
+        uint8_t op = bc[pc].op.code;
+        if (op == EXTENDED_ARG) return;
+        pcs[n++] = pc;
+        pc += aj_instr_size(op);
+    }
+    if (n < 3) return;
+    uint8_t last_op = bc[pcs[n - 1]].op.code;
+    if (last_op != JUMP_BACKWARD && last_op != JUMP_BACKWARD_NO_INTERRUPT) return;
+    int back_tgt = pcs[n - 1] + aj_instr_size(last_op) - (int)bc[pcs[n - 1]].op.arg;
+    if (back_tgt != hdr_pc) return;
+
+    int body_start_idx = 0;
+    int body_end_idx = n - 1;
+    uint8_t lim_is_const = 0, lim_local = 0xFF, cmp_inclusive = 0;
+    int64_t lim_const = 0;
+    int exit_pc = -1;
+    uint8_t has_init_load = 0, init_load_loc = 0xFF;
+
+    if (is_for_range) {
+        if (iv_local == 0xFF || iv_local >= jc->nlocals) return;
+        if (jc->local_types[iv_local] != AJ_T_INT || jc->local_reg[iv_local] < 0) return;
+        uint8_t op0 = bc[pcs[0]].op.code;
+        if (op0 != FOR_ITER && op0 != FOR_ITER_RANGE) return;
+        uint8_t op1 = bc[pcs[1]].op.code;
+        if (op1 == STORE_FAST && bc[pcs[1]].op.arg == iv_local) {
+            body_start_idx = 2;
+        }
+        else if (op1 == STORE_FAST_LOAD_FAST && (bc[pcs[1]].op.arg >> 4) == iv_local) {
+            body_start_idx = 2;
+            has_init_load = 1;
+            init_load_loc = bc[pcs[1]].op.arg & 15;
+        }
+        else {
+            return;
+        }
+        if (body_start_idx >= body_end_idx) return;
+    }
+    else {
+        /* While loop: verify NO external jump targets hdr_pc (must enter via CPython's
+         * hoisted loop-entry test or OSR JUMP_BACKWARD so `iv < lim` holds at entry!). */
+        if (!jc->is_loop) {
+            for (int spc = 0; spc < code_len; ) {
+                uint8_t sop = bc[spc].op.code;
+                int ssz = aj_instr_size(sop);
+                if (sop == EXTENDED_ARG) return;
+                if (spc < hdr_pc || spc >= back_end_pc) {
+                    int t = -1;
+                    if (sop == POP_JUMP_IF_FALSE || sop == POP_JUMP_IF_TRUE || sop == JUMP_FORWARD)
+                        t = spc + ssz + (int)bc[spc].op.arg;
+                    else if (sop == JUMP_BACKWARD || sop == JUMP_BACKWARD_NO_INTERRUPT)
+                        t = spc + ssz - (int)bc[spc].op.arg;
+                    if (t == hdr_pc) return;
+                }
+                spc += ssz;
+            }
+        }
+        /* Match tail: ... (iv += 1) (iv < lim | iv <= lim) POP_JUMP_IF_FALSE exit JUMP_BACKWARD hdr */
+        if (n < 9) return;
+        if (bc[pcs[n - 2]].op.code != POP_JUMP_IF_FALSE) return;
+        exit_pc = pcs[n - 2] + aj_instr_size(POP_JUMP_IF_FALSE) + (int)bc[pcs[n - 2]].op.arg;
+        if (exit_pc < back_end_pc || exit_pc >= code_len) return;
+        uint8_t cop = bc[pcs[n - 3]].op.code;
+        if (cop != COMPARE_OP && cop != COMPARE_OP_INT) return;
+        int cmp_op = bc[pcs[n - 3]].op.arg >> 5;
+        if (cmp_op == Py_LT) cmp_inclusive = 0;
+        else if (cmp_op == Py_LE) cmp_inclusive = 1;
+        else return;
+
+        int test_start = -1;
+        int fused_inc_store = 0;
+        uint8_t top = bc[pcs[n - 4]].op.code;
+        if (top == LOAD_FAST_LOAD_FAST) {
+            iv_local = bc[pcs[n - 4]].op.arg >> 4;
+            lim_local = bc[pcs[n - 4]].op.arg & 15;
+            lim_is_const = 0;
+            test_start = n - 4;
+        }
+        else {
+            if (top == LOAD_CONST) {
+                PyObject *co = PyTuple_GET_ITEM(code->co_consts, bc[pcs[n - 4]].op.arg);
+                if (!aj_unbox_i64(co, &lim_const)) return;
+                if (lim_const < 4 || lim_const > (1LL << 50) - (int64_t)cmp_inclusive) return;
+                lim_is_const = 1;
+            }
+            else if (top == LOAD_FAST || top == LOAD_FAST_CHECK) {
+                lim_local = bc[pcs[n - 4]].op.arg;
+                lim_is_const = 0;
+            }
+            else return;
+
+            uint8_t pop = bc[pcs[n - 5]].op.code;
+            if (pop == LOAD_FAST || pop == LOAD_FAST_CHECK) {
+                iv_local = bc[pcs[n - 5]].op.arg;
+                test_start = n - 5;
+            }
+            else if (pop == STORE_FAST_LOAD_FAST &&
+                     (bc[pcs[n - 5]].op.arg >> 4) == (bc[pcs[n - 5]].op.arg & 15))
+            {
+                iv_local = bc[pcs[n - 5]].op.arg >> 4;
+                fused_inc_store = 1;
+                test_start = n - 4;
+            }
+            else return;
+        }
+        if (iv_local >= jc->nlocals || jc->local_types[iv_local] != AJ_T_INT ||
+            jc->local_reg[iv_local] < 0)
+            return;
+        if (!lim_is_const) {
+            if (lim_local >= jc->nlocals || lim_local == iv_local ||
+                jc->local_types[lim_local] != AJ_T_INT)
+                return;
+        }
+
+        /* Match `iv += 1` immediately before test */
+        int inc_store = fused_inc_store ? (n - 5) : (test_start - 1);
+        if (inc_store < 4) return;
+        if (!fused_inc_store) {
+            if (bc[pcs[inc_store]].op.code != STORE_FAST || bc[pcs[inc_store]].op.arg != iv_local)
+                return;
+        }
+        uint8_t aop = bc[pcs[inc_store - 1]].op.code;
+        int abase = (bc[pcs[inc_store - 1]].op.arg >= 13)
+                    ? (bc[pcs[inc_store - 1]].op.arg - 13) : bc[pcs[inc_store - 1]].op.arg;
+        if ((aop != BINARY_OP && aop != BINARY_OP_ADD_INT) || abase != NB_ADD) return;
+        if (bc[pcs[inc_store - 2]].op.code != LOAD_CONST) return;
+        int64_t step_c = 0;
+        if (!aj_unbox_i64(PyTuple_GET_ITEM(code->co_consts, bc[pcs[inc_store - 2]].op.arg), &step_c) ||
+            step_c != 1)
+            return;
+        uint8_t ilop = bc[pcs[inc_store - 3]].op.code;
+        if ((ilop != LOAD_FAST && ilop != LOAD_FAST_CHECK) || bc[pcs[inc_store - 3]].op.arg != iv_local)
+            return;
+
+        body_start_idx = 0;
+        body_end_idx = inc_store - 3;
+        if (body_end_idx <= 0) return;
+    }
+
+    /* Dry-run symbolic stack & opcode validation on body pcs[body_start_idx .. body_end_idx) */
+    int sp = has_init_load ? 1 : 0;
+    int n_wr = 0;
+    uint8_t wr[3] = { 0, 0, 0 };
+    if (has_init_load) {
+        if (init_load_loc >= jc->nlocals || jc->local_types[init_load_loc] != AJ_T_INT ||
+            jc->local_reg[init_load_loc] < 0)
+            return;
+    }
+    for (int idx = body_start_idx; idx < body_end_idx; idx++) {
+        uint8_t op = bc[pcs[idx]].op.code;
+        uint8_t arg = bc[pcs[idx]].op.arg;
+        switch (op) {
+        case NOP:
+            break;
+        case LOAD_FAST:
+        case LOAD_FAST_CHECK:
+            if (arg >= jc->nlocals || jc->local_types[arg] != AJ_T_INT || jc->local_reg[arg] < 0)
+                return;
+            if (++sp > 4) return;
+            break;
+        case LOAD_FAST_LOAD_FAST: {
+            uint8_t l0 = arg >> 4, l1 = arg & 15;
+            if (l0 >= jc->nlocals || jc->local_types[l0] != AJ_T_INT || jc->local_reg[l0] < 0 ||
+                l1 >= jc->nlocals || jc->local_types[l1] != AJ_T_INT || jc->local_reg[l1] < 0)
+                return;
+            sp += 2;
+            if (sp > 4) return;
+            break;
+        }
+        case LOAD_CONST: {
+            int64_t cv = 0;
+            if (!aj_unbox_i64(PyTuple_GET_ITEM(code->co_consts, arg), &cv)) return;
+            if (++sp > 4) return;
+            break;
+        }
+        case STORE_FAST:
+        case STORE_FAST_LOAD_FAST:
+        case STORE_FAST_STORE_FAST: {
+            uint8_t slocs[2];
+            int ns = 1, has_ld = 0;
+            uint8_t ld_loc = 0;
+            if (op == STORE_FAST) { slocs[0] = arg; }
+            else if (op == STORE_FAST_LOAD_FAST) { slocs[0] = arg >> 4; ld_loc = arg & 15; has_ld = 1; }
+            else { slocs[0] = arg >> 4; slocs[1] = arg & 15; ns = 2; }
+            if (sp < ns) return;
+            for (int k = 0; k < ns; k++) {
+                uint8_t s = slocs[k];
+                if (s == iv_local || (!is_for_range && !lim_is_const && s == lim_local)) return;
+                if (s >= jc->nlocals || jc->local_types[s] != AJ_T_INT || jc->local_reg[s] < 0) return;
+                int found = 0;
+                for (int w = 0; w < n_wr; w++) if (wr[w] == s) { found = 1; break; }
+                if (!found) {
+                    if (n_wr >= 3) return;
+                    wr[n_wr++] = s;
+                }
+            }
+            sp -= ns;
+            if (has_ld) {
+                if (ld_loc >= jc->nlocals || jc->local_types[ld_loc] != AJ_T_INT ||
+                    jc->local_reg[ld_loc] < 0)
+                    return;
+                if (++sp > 4) return;
+            }
+            break;
+        }
+        case UNARY_NEGATIVE:
+        case UNARY_INVERT:
+            if (sp < 1) return;
+            break;
+        case BINARY_OP:
+        case BINARY_OP_ADD_INT:
+        case BINARY_OP_SUBTRACT_INT:
+        case BINARY_OP_MULTIPLY_INT: {
+            int base_op = (arg >= 13) ? (arg - 13) : arg;
+            if (sp < 2) return;
+            if (base_op != NB_ADD && base_op != NB_SUBTRACT && base_op != NB_MULTIPLY &&
+                base_op != NB_AND && base_op != NB_OR && base_op != NB_XOR &&
+                base_op != NB_LSHIFT && base_op != NB_RSHIFT)
+                return;
+            sp--;
+            break;
+        }
+        default:
+            return;
+        }
+    }
+    if (sp != 0 || n_wr == 0) return;
+
+    out->valid = 1;
+    out->is_for_range = (uint8_t)is_for_range;
+    out->iv_local = iv_local;
+    out->lim_is_const = lim_is_const;
+    out->lim_local = lim_local;
+    out->cmp_inclusive = cmp_inclusive;
+    out->has_init_load = has_init_load;
+    out->init_load_loc = init_load_loc;
+    out->use_regs = (uint8_t)use_regs;
+    out->depth = depth;
+    out->is_unit_step = (uint8_t)is_unit_step;
+    out->lim_const = lim_const;
+    out->body_start_pc = pcs[body_start_idx];
+    out->body_end_pc = pcs[body_end_idx];
+    out->exit_pc = exit_pc;
+    out->n_written = n_wr;
+    for (int w = 0; w < n_wr; w++) out->written_locs[w] = wr[w];
+}
+
+typedef struct {
+    int     reg;
+    uint8_t is_const;
+    uint8_t is_local_pin;
+    uint8_t bounded_u50;
+    uint8_t deferred_asr_shift;
+    int64_t cval;
+} AJPureVal;
+
+static int
+aj_pure_alloc_reg(const AJPureVal *ustk, int sp, int avoid_reg)
+{
+    for (int r = 0; r <= 4; r++) {
+        if (r == avoid_reg) continue;
+        int used = 0;
+        for (int j = 0; j < sp; j++) {
+            if (!ustk[j].is_const && !ustk[j].is_local_pin && ustk[j].reg == r) {
+                used = 1;
+                break;
+            }
+        }
+        if (!used) return r;
+    }
+    return -1;
+}
+
+static void
+aj_pure_materialize_pin(Arm64Asm *a, AJPureVal *ustk, int sp, int pin_reg, int avoid_reg)
+{
+    for (int j = 0; j < sp; j++) {
+        if (!ustk[j].is_const && ustk[j].is_local_pin && ustk[j].reg == pin_reg) {
+            int r = aj_pure_alloc_reg(ustk, sp, avoid_reg);
+            if (r < 0) { a->err = 1; return; }
+            a_mov(a, r, pin_reg);
+            ustk[j].reg = r;
+            ustk[j].is_local_pin = 0;
+        }
+    }
+}
+
+/* Emit 4x/8x unrolled pure-int64 ALU pre-loop with static range overflow elimination
+ * (`0 <= iv < 2^50`) and coalesced `eval_breaker`! */
+static void
+a_emit_pure_alu_unroll4(Arm64Asm *a, const AngeloJitCode *jc, PyCodeObject *code,
+                        const AJPureAluSpec *p, int scalar_lbl, int brk_deopt_lbl, int is_func)
+{
+    if (!p->valid) return;
+    _Py_CODEUNIT *bc = _PyCode_CODE(code);
+    int iv_pin = jc->local_reg[p->iv_local];
+    int ovf_lbl = is_func ? LBL_FUNC_DEOPT : LBL_U4_OVF_RESTORE;
+    static const int save_regs[3] = { 7, X_TMP5, X_TMP6 };
+
+    int uf = ((p->body_end_pc - p->body_start_pc) <= 24) ? 8 : 4;
+    int sk_scalar[8];
+    int n_sk_scalar = 0;
+
+    if (p->is_for_range) {
+        /* Hoist ALL range-safety checks ONCE before u_hdr:
+         *   step == 1 && len >= uf && start >= 0 && start + len <= 2^50
+         * Since start + len is loop-invariant, every iv_k in u_hdr is proven in [0, 2^50)! */
+        if (!p->is_unit_step) {
+            a_cmp_imm(a, X_RSTP, 1);
+            sk_scalar[n_sk_scalar++] = a_skip_begin(a); /* NE -> scalar */
+        }
+        a_cmp_imm(a, X_RLEN, (uint32_t)uf);
+        sk_scalar[n_sk_scalar++] = a_skip_begin(a); /* LT -> scalar */
+        a_cmp_imm(a, X_RSTA, 0);
+        sk_scalar[n_sk_scalar++] = a_skip_begin(a); /* LT -> scalar */
+        a_adds(a, X_TMP0, X_RSTA, X_RLEN);
+        sk_scalar[n_sk_scalar++] = a_skip_begin(a); /* VS -> scalar */
+        a_mov_imm64(a, 6, (1LL << 50));
+        a_cmp(a, X_TMP0, 6);
+        sk_scalar[n_sk_scalar++] = a_skip_begin(a); /* GT -> scalar */
+    }
+    else {
+        if (p->lim_is_const) {
+            a_mov_imm64(a, 6, p->lim_const);
+        }
+        else {
+            a_load_local(a, jc, p->lim_local, 6);
+            a_cmp_imm(a, 6, 0);
+            sk_scalar[n_sk_scalar++] = a_skip_begin(a); /* LT -> scalar */
+            a_mov_imm64(a, X_TMP0, (1LL << 50) - (int64_t)p->cmp_inclusive);
+            a_cmp(a, 6, X_TMP0);
+            sk_scalar[n_sk_scalar++] = a_skip_begin(a); /* GT -> scalar */
+        }
+        a_cmp_imm(a, iv_pin, 0);
+        sk_scalar[n_sk_scalar++] = a_skip_begin(a); /* LT -> scalar */
+    }
+
+    int u4_hdr = a->len;
+    int sk_lt_u = -1;
+
+    if (p->is_for_range) {
+        a_cmp_imm(a, X_RLEN, (uint32_t)uf);
+        sk_lt_u = a_skip_begin(a); /* LT -> scalar */
+    }
+    else {
+        a_sub(a, X_TMP0, 6, iv_pin);
+        if (p->cmp_inclusive) a_add_imm(a, X_TMP0, X_TMP0, 1);
+        a_cmp_imm(a, X_TMP0, (uint32_t)uf);
+        sk_lt_u = a_skip_begin(a); /* LT -> check rem <= 0 then scalar */
+    }
+
+    /* Coalesced periodic eval_breaker check once per uf iterations */
+    a_subs_imm(a, X_TICK, X_TICK, (uint32_t)uf);
+    int sk_brk = a_skip_begin(a);
+    a_mov_imm64(a, X_TICK, AJ_BREAKER_PERIOD);
+    a_ldr(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, eval_breaker_ptr));
+    a_ldr(a, X_TMP0, X_TMP0, 0);
+    a_ldr(a, X_TMP1, X_CTX, offsetof(AngeloJitCtx, expected_instr_ver));
+    a_cmp(a, X_TMP0, X_TMP1);
+    a_bcond(a, CC_NE, brk_deopt_lbl);
+    a_skip_end_bcond(a, sk_brk, CC_GT);
+
+    if (!is_func) {
+        for (int w = 0; w < p->n_written; w++) {
+            a_mov(a, save_regs[w], jc->local_reg[p->written_locs[w]]);
+        }
+    }
+
+    int base_iv_reg = p->is_for_range ? X_RSTA : iv_pin;
+    for (int k = 0; k < uf; k++) {
+        int iv_k_reg = base_iv_reg;
+        if (k > 0) {
+            a_add_imm(a, 5, base_iv_reg, (uint32_t)k);
+            iv_k_reg = 5;
+        }
+        AJPureVal ustk[8];
+        int sp = 0;
+        if (p->has_init_load) {
+            memset(&ustk[0], 0, sizeof(AJPureVal));
+            if (p->init_load_loc == p->iv_local) {
+                ustk[0].reg = iv_k_reg;
+                ustk[0].is_local_pin = 1;
+                ustk[0].bounded_u50 = 1;
+            }
+            else {
+                ustk[0].reg = jc->local_reg[p->init_load_loc];
+                ustk[0].is_local_pin = 1;
+            }
+            sp = 1;
+        }
+
+        for (int pc = p->body_start_pc; pc < p->body_end_pc; ) {
+            uint8_t op = bc[pc].op.code;
+            uint8_t arg = bc[pc].op.arg;
+            int sz = aj_instr_size(op);
+            switch (op) {
+            case NOP:
+                break;
+            case LOAD_FAST:
+            case LOAD_FAST_CHECK:
+            case LOAD_FAST_LOAD_FAST: {
+                uint8_t pair[2];
+                int cnt = (op == LOAD_FAST_LOAD_FAST) ? 2 : 1;
+                if (cnt == 2) { pair[0] = arg >> 4; pair[1] = arg & 15; }
+                else { pair[0] = arg; }
+                for (int j = 0; j < cnt; j++) {
+                    memset(&ustk[sp], 0, sizeof(AJPureVal));
+                    if (pair[j] == p->iv_local) {
+                        ustk[sp].reg = iv_k_reg;
+                        ustk[sp].is_local_pin = 1;
+                        ustk[sp].bounded_u50 = 1;
+                    }
+                    else {
+                        ustk[sp].reg = jc->local_reg[pair[j]];
+                        ustk[sp].is_local_pin = 1;
+                    }
+                    sp++;
+                }
+                break;
+            }
+            case LOAD_CONST: {
+                int64_t cv = 0;
+                aj_unbox_i64(PyTuple_GET_ITEM(code->co_consts, arg), &cv);
+                memset(&ustk[sp], 0, sizeof(AJPureVal));
+                ustk[sp].is_const = 1;
+                ustk[sp].cval = cv;
+                if (cv >= 0 && cv < (1LL << 50)) ustk[sp].bounded_u50 = 1;
+                sp++;
+                break;
+            }
+            case STORE_FAST:
+            case STORE_FAST_LOAD_FAST:
+            case STORE_FAST_STORE_FAST: {
+                uint8_t slocs[2];
+                int ns = 1, has_ld = 0;
+                uint8_t ld_loc = 0;
+                if (op == STORE_FAST) { slocs[0] = arg; }
+                else if (op == STORE_FAST_LOAD_FAST) { slocs[0] = arg >> 4; ld_loc = arg & 15; has_ld = 1; }
+                else { slocs[0] = arg >> 4; slocs[1] = arg & 15; ns = 2; }
+                for (int j = 0; j < ns; j++) {
+                    AJPureVal v = ustk[--sp];
+                    int dpin = jc->local_reg[slocs[j]];
+                    int avoid = (!v.is_const && !v.is_local_pin) ? v.reg : -1;
+                    aj_pure_materialize_pin(a, ustk, sp, dpin, avoid);
+                    if (v.is_const) a_mov_imm64(a, dpin, v.cval);
+                    else if (v.reg != dpin) a_mov(a, dpin, v.reg);
+                }
+                if (has_ld) {
+                    memset(&ustk[sp], 0, sizeof(AJPureVal));
+                    if (ld_loc == p->iv_local) {
+                        ustk[sp].reg = iv_k_reg;
+                        ustk[sp].is_local_pin = 1;
+                        ustk[sp].bounded_u50 = 1;
+                    }
+                    else {
+                        ustk[sp].reg = jc->local_reg[ld_loc];
+                        ustk[sp].is_local_pin = 1;
+                    }
+                    sp++;
+                }
+                break;
+            }
+            case UNARY_NEGATIVE:
+            case UNARY_INVERT: {
+                AJPureVal v = ustk[--sp];
+                int dst = aj_pure_alloc_reg(ustk, sp, -1);
+                if (dst < 0) { a->err = 1; return; }
+                if (v.is_const) {
+                    if (op == UNARY_NEGATIVE && v.cval == INT64_MIN) {
+                        a_b(a, ovf_lbl);
+                        memset(&ustk[sp], 0, sizeof(AJPureVal));
+                        ustk[sp].is_const = 1;
+                        sp++;
+                        break;
+                    }
+                    else {
+                        int64_t rval = (op == UNARY_INVERT) ? ~v.cval : -v.cval;
+                        memset(&ustk[sp], 0, sizeof(AJPureVal));
+                        ustk[sp].is_const = 1;
+                        ustk[sp].cval = rval;
+                        sp++;
+                        break;
+                    }
+                }
+                if (op == UNARY_INVERT) {
+                    a_mvn(a, dst, v.reg);
+                }
+                else if (v.bounded_u50) {
+                    a_sub(a, dst, X_XZR, v.reg);
+                }
+                else {
+                    a_subs(a, dst, X_XZR, v.reg);
+                    a_bcond(a, CC_VS, ovf_lbl);
+                }
+                memset(&ustk[sp], 0, sizeof(AJPureVal));
+                ustk[sp].reg = dst;
+                sp++;
+                break;
+            }
+            case BINARY_OP:
+            case BINARY_OP_ADD_INT:
+            case BINARY_OP_SUBTRACT_INT:
+            case BINARY_OP_MULTIPLY_INT: {
+                int base_op = (arg >= 13) ? (arg - 13) : arg;
+                AJPureVal rhs = ustk[--sp];
+                AJPureVal lhs = ustk[--sp];
+
+                /* Fuse (x >> c) immediately followed by (A ^ (x >> c)) -> single EOR_ASR! */
+                if (base_op == NB_RSHIFT && !lhs.is_const && rhs.is_const &&
+                    rhs.cval >= 1 && rhs.cval <= 63 && sp >= 1 &&
+                    !ustk[sp - 1].is_const && !ustk[sp - 1].deferred_asr_shift &&
+                    pc + sz < p->body_end_pc && bc[pc + sz].op.code == BINARY_OP)
+                {
+                    int next_arg = bc[pc + sz].op.arg;
+                    int next_base = (next_arg >= 13) ? (next_arg - 13) : next_arg;
+                    if (next_base == NB_XOR) {
+                        memset(&ustk[sp], 0, sizeof(AJPureVal));
+                        ustk[sp].reg = lhs.reg;
+                        ustk[sp].is_local_pin = lhs.is_local_pin;
+                        ustk[sp].bounded_u50 = lhs.bounded_u50;
+                        ustk[sp].deferred_asr_shift = (uint8_t)rhs.cval;
+                        sp++;
+                        break;
+                    }
+                }
+
+                int fused_store = 0;
+                int dst = -1;
+                if (sp == 0 && pc + sz < p->body_end_pc && bc[pc + sz].op.code == STORE_FAST) {
+                    uint8_t sloc = bc[pc + sz].op.arg;
+                    dst = jc->local_reg[sloc];
+                    fused_store = 1;
+                }
+                else {
+                    dst = aj_pure_alloc_reg(ustk, sp, -1);
+                }
+                if (dst < 0) { a->err = 1; return; }
+
+                int out_u50 = 0;
+                if (base_op == NB_XOR && rhs.deferred_asr_shift > 0 && !lhs.is_const) {
+                    a_eor_asr(a, dst, lhs.reg, rhs.reg, (uint32_t)rhs.deferred_asr_shift);
+                    if (lhs.bounded_u50 && rhs.bounded_u50) out_u50 = 1;
+                }
+                else if (base_op == NB_MULTIPLY && lhs.bounded_u50 && !lhs.is_const &&
+                         rhs.is_const && rhs.cval >= 0 && rhs.cval <= 1024)
+                {
+                    if (rhs.cval == 0) a_mov_imm64(a, dst, 0);
+                    else if (rhs.cval == 1) { if (dst != lhs.reg) a_mov(a, dst, lhs.reg); out_u50 = 1; }
+                    else if (rhs.cval == 2) a_lsl_imm(a, dst, lhs.reg, 1);
+                    else if (rhs.cval == 3) a_add_lsl(a, dst, lhs.reg, lhs.reg, 1);
+                    else if (rhs.cval == 5) a_add_lsl(a, dst, lhs.reg, lhs.reg, 2);
+                    else if (rhs.cval == 9) a_add_lsl(a, dst, lhs.reg, lhs.reg, 3);
+                    else if ((rhs.cval & (rhs.cval - 1)) == 0) {
+                        uint32_t sh = (uint32_t)__builtin_ctzll((unsigned long long)rhs.cval);
+                        a_lsl_imm(a, dst, lhs.reg, sh);
+                    }
+                    else {
+                        a_mov_imm64(a, X_TMP3, rhs.cval);
+                        a_mul(a, dst, lhs.reg, X_TMP3);
+                    }
+                }
+                else if ((base_op == NB_ADD || base_op == NB_SUBTRACT) && lhs.bounded_u50 &&
+                         !lhs.is_const && rhs.is_const && rhs.cval >= -4095 && rhs.cval <= 4095)
+                {
+                    int64_t delta = (base_op == NB_ADD) ? rhs.cval : -rhs.cval;
+                    if (delta == 0) { if (dst != lhs.reg) a_mov(a, dst, lhs.reg); out_u50 = 1; }
+                    else if (delta > 0) a_add_imm(a, dst, lhs.reg, (uint32_t)delta);
+                    else a_sub_imm(a, dst, lhs.reg, (uint32_t)(-delta));
+                }
+                else if (base_op == NB_LSHIFT && lhs.bounded_u50 && !lhs.is_const &&
+                         rhs.is_const && rhs.cval >= 0 && rhs.cval <= 12)
+                {
+                    a_lsl_imm(a, dst, lhs.reg, (uint32_t)rhs.cval);
+                }
+                else if (base_op == NB_RSHIFT && !lhs.is_const && rhs.is_const && rhs.cval >= 0) {
+                    uint32_t sh = (rhs.cval >= 63) ? 63U : (uint32_t)rhs.cval;
+                    a_asr_imm(a, dst, lhs.reg, sh);
+                    if (lhs.bounded_u50) out_u50 = 1;
+                }
+                else {
+                    int lreg = lhs.reg;
+                    if (lhs.is_const) { a_mov_imm64(a, X_TMP4, lhs.cval); lreg = X_TMP4; }
+                    int rreg = rhs.reg;
+                    int r_const_flag = rhs.is_const;
+                    if (rhs.is_const) {
+                        int direct = 0;
+                        uint32_t nb = 0;
+                        if ((base_op == NB_ADD || base_op == NB_SUBTRACT) &&
+                            rhs.cval > -4096 && rhs.cval < 4096 && rhs.cval != 0) direct = 1;
+                        else if (base_op == NB_MULTIPLY && (rhs.cval == 2 || rhs.cval == 3)) direct = 1;
+                        else if (base_op == NB_RSHIFT && rhs.cval >= 0) direct = 1;
+                        else if (base_op == NB_LSHIFT && rhs.cval >= 0 && rhs.cval < 63) direct = 1;
+                        else if (base_op == NB_AND && aj_is_lowbits_mask(rhs.cval, &nb)) direct = 1;
+                        if (!direct) {
+                            a_mov_imm64(a, X_TMP3, rhs.cval);
+                            rreg = X_TMP3;
+                            r_const_flag = 0;
+                        }
+                    }
+                    a_emit_int_binop_ex(a, base_op, dst, lreg, rreg, r_const_flag, rhs.cval, ovf_lbl);
+                }
+
+                if (fused_store) {
+                    pc += sz;
+                    sz = aj_instr_size(bc[pc].op.code);
+                }
+                else {
+                    memset(&ustk[sp], 0, sizeof(AJPureVal));
+                    ustk[sp].reg = dst;
+                    ustk[sp].bounded_u50 = (uint8_t)out_u50;
+                    sp++;
+                }
+                break;
+            }
+            default:
+                a->err = 1;
+                return;
+            }
+            pc += sz;
+        }
+    }
+
+    if (p->is_for_range) {
+        a_add_imm(a, iv_pin, X_RSTA, (uint32_t)(uf - 1));
+        a_add_imm(a, X_RSTA, X_RSTA, (uint32_t)uf);
+        a_sub_imm(a, X_RLEN, X_RLEN, (uint32_t)uf);
+    }
+    else {
+        a_add_imm(a, iv_pin, iv_pin, (uint32_t)uf);
+    }
+    int back_rel = u4_hdr - a->len;
+    a_emit(a, 0x14000000U | ((uint32_t)back_rel & 0x03FFFFFFU));
+
+    /* OSR overflow-restore stub (out-of-line) */
+    if (!is_func) {
+        a_bind_special(a, LBL_U4_OVF_RESTORE);
+        for (int w = 0; w < p->n_written; w++) {
+            a_mov(a, jc->local_reg[p->written_locs[w]], save_regs[w]);
+        }
+        a_b(a, scalar_lbl);
+    }
+
+    if (p->is_for_range) {
+        int sidx = 0;
+        if (!p->is_unit_step) a_skip_end_bcond(a, sk_scalar[sidx++], CC_NE);
+        a_skip_end_bcond(a, sk_scalar[sidx++], CC_LT);
+        a_skip_end_bcond(a, sk_scalar[sidx++], CC_LT);
+        a_skip_end_bcond(a, sk_scalar[sidx++], CC_VS);
+        a_skip_end_bcond(a, sk_scalar[sidx++], CC_GT);
+        a_skip_end_bcond(a, sk_lt_u, CC_LT);
+    }
+    else {
+        /* Cold tail exit check (runs ONCE at loop end when rem < uf):
+         * if rem <= 0 -> exit loop directly without running an extra scalar iter! */
+        a_skip_end_bcond(a, sk_lt_u, CC_LT);
+        a_cmp_imm(a, X_TMP0, 0);
+        if (is_func) {
+            a_bcond(a, CC_LE, p->exit_pc);
+        }
+        else {
+            int sk_not_done = a_skip_begin(a);
+            a_mov_imm64(a, X_TMP0, p->exit_pc);
+            a_str(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, exit_pc));
+            a_b(a, LBL_LOOP_BREAK);
+            a_skip_end_bcond(a, sk_not_done, CC_GT);
+        }
+        int sidx = 0;
+        if (!p->lim_is_const) {
+            a_skip_end_bcond(a, sk_scalar[sidx++], CC_LT);
+            a_skip_end_bcond(a, sk_scalar[sidx++], CC_GT);
+        }
+        a_skip_end_bcond(a, sk_scalar[sidx++], CC_LT);
+    }
 }
 
 /* Emit the 4x-unrolled + prefetched fast loop pre-header right before LBL_LOOP_HEADER.
  * Falls straight through to LBL_LOOP_HEADER for < 4 remaining elements or any guard/overflow miss. */
 static void
-a_emit_outer_unroll4(Arm64Asm *a, const AngeloJitCode *jc)
+a_emit_outer_unroll4(Arm64Asm *a, const AngeloJitCode *jc, PyCodeObject *code)
 {
+    if (jc->outer_vec.kind != AJ_VEC_NONE) {
+        a_emit_vec_preloop(a, jc, &jc->outer_vec, -1);
+        return;
+    }
+    if (jc->outer_pure_alu.valid) {
+        a_emit_pure_alu_unroll4(a, jc, code, &jc->outer_pure_alu, LBL_LOOP_HEADER, LBL_DEOPT_HEADER, 0);
+        return;
+    }
     if (jc->unroll_kind == 0) return;
 
     if (jc->unroll_kind == 1) {
-        /* 4x unrolled FOR_ITER_LIST / FOR_ITER_TUPLE sum (exact left-to-right order!) */
+        /* 4x unrolled FOR_ITER_LIST / FOR_ITER_TUPLE / FOR_ITER_SEQBUF sum (exact left-to-right order!) */
         uint8_t s_loc = jc->unroll_acc_local;
         uint8_t x_loc = jc->unroll_c0;
         int is_flt = (jc->iter_elem_type == AJ_T_FLOAT);
+        int is_seqbuf = (jc->loop_kind == AJ_LOOP_SEQBUF);
         int s_pin = jc->local_reg[s_loc];
         if (s_pin < 0) return;
         int hreg = is_flt ? jc->hoist_pyfloat_reg : jc->hoist_pylong_reg;
@@ -4128,20 +7164,38 @@ a_emit_outer_unroll4(Arm64Asm *a, const AngeloJitCode *jc)
         a_bcond(a, CC_NE, LBL_DEOPT_HEADER);
         a_skip_end_bcond(a, sk_ubrk, CC_GT);
 
-        /* Prefetch PyObject* 8 ahead (strictly in-bounds when X_RLEN >= 12) */
-        a_cmp_imm(a, X_RLEN, 12);
-        int sk_pf = a_skip_begin(a);
-        a_add_imm(a, X_TMP5, X_RSTA, 8);
-        a_ldr_idx8(a, X_TMP0, X_RSTP, X_TMP5);
-        a_prfm_off(a, X_TMP0, 0);
-        a_skip_end_bcond(a, sk_pf, CC_LT);
+        if (!is_seqbuf) {
+            /* Prefetch PyObject* 8 ahead (strictly in-bounds when X_RLEN >= 12) */
+            a_cmp_imm(a, X_RLEN, 12);
+            int sk_pf = a_skip_begin(a);
+            a_add_imm(a, X_TMP5, X_RSTA, 8);
+            a_ldr_idx8(a, X_TMP0, X_RSTP, X_TMP5);
+            a_prfm_off(a, X_TMP0, 0);
+            a_skip_end_bcond(a, sk_pf, CC_LT);
 
-        /* Load & unbox ALL 4 elements BEFORE mutating s_pin or X_RSTA/X_RLEN!
-         * On any type mismatch, branch cleanly to scalar LBL_LOOP_HEADER. */
-        a_add_lsl(a, X_TMP6, X_RSTP, X_RSTA, 3); /* X_TMP6 = &items[idx] */
-        for (int k = 0; k < 4; k++) {
-            a_ldr(a, X_TMP0, X_TMP6, (size_t)k * 8U);
-            a_emit_unbox_obj_ex(a, X_TMP0, is_flt, k, hreg, LBL_LOOP_HEADER);
+            /* Load & unbox ALL 4 elements BEFORE mutating s_pin or X_RSTA/X_RLEN!
+             * On any type mismatch, branch cleanly to scalar LBL_LOOP_HEADER. */
+            a_add_lsl(a, X_TMP6, X_RSTP, X_RSTA, 3); /* X_TMP6 = &items[idx] */
+            for (int k = 0; k < 4; k++) {
+                a_ldr(a, X_TMP0, X_TMP6, (size_t)k * 8U);
+                a_emit_unbox_obj_ex(a, X_TMP0, is_flt, k, hreg, LBL_LOOP_HEADER);
+            }
+        }
+        else {
+            uint8_t bf = jc->iter0_buf_fmt;
+            for (int k = 0; k < 4; k++) {
+                int ir = (k == 0) ? X_RSTA : X_TMP5;
+                if (k > 0) a_add_imm(a, X_TMP5, X_RSTA, (uint32_t)k);
+                switch (bf) {
+                case AJ_BUF_F64: a_ldr_d_idx8(a, k, X_RSTP, ir); break;
+                case AJ_BUF_F32: a_ldr_s_idx4(a, k, X_RSTP, ir); a_fcvt_ds(a, k, k); break;
+                case AJ_BUF_I64: a_ldr_idx8(a, k, X_RSTP, ir); break;
+                case AJ_BUF_I32: a_ldrsw_idx4(a, k, X_RSTP, ir); break;
+                case AJ_BUF_U8:  a_ldrb_idx(a, k, X_RSTP, ir); break;
+                case AJ_BUF_I8:  a_ldrsb_idx(a, k, X_RSTP, ir); break;
+                default: break;
+                }
+            }
         }
         if (is_flt) {
             /* EXACT left-to-right IEEE-754 FADD order (NO reassociation!) */
@@ -4170,8 +7224,8 @@ a_emit_outer_unroll4(Arm64Asm *a, const AngeloJitCode *jc)
         a_emit(a, 0x14000000U | ((uint32_t)back_rel & 0x03FFFFFFU));
     }
     else if (jc->unroll_kind == 2) {
-        /* 4x unrolled BCE'd FOR_ITER_RANGE float dot product: s += a[i] * b[i]
-         * Preserves 100% exact left-to-right FMUL -> FADD (NO auto-FMA, NO reassociation!). */
+        /* 8x NEON FMUL.2D (for contiguous f64 buffers) + 4x unrolled fallback dot product:
+         * s += a[i] * b[i]. Preserves 100% EXACT left-to-right FMUL -> FADD (NO auto-FMA, NO reassociation!). */
         uint8_t s_loc = jc->unroll_acc_local;
         uint8_t iv = jc->outer_iv_local;
         int c0 = jc->unroll_c0, c1 = jc->unroll_c1;
@@ -4179,6 +7233,92 @@ a_emit_outer_unroll4(Arm64Asm *a, const AngeloJitCode *jc)
         if (s_pin < 0) return;
         const AJContSpec *cs0 = &jc->conts[c0];
         const AJContSpec *cs1 = &jc->conts[c1];
+
+        if (cs0->kind == AJ_T_BUFFER && cs0->buf_fmt == AJ_BUF_F64 &&
+            cs1->kind == AJ_T_BUFFER && cs1->buf_fmt == AJ_BUF_F64)
+        {
+            /* Ultra-fast step==1 8x NEON FMUL.2D + exact left-to-right scalar FADD! */
+            a_cmp_imm(a, X_RSTP, 1);
+            int sk_not1 = a_skip_begin(a);
+            a_cmp_imm(a, X_RLEN, 8);
+            int sk_lt8 = a_skip_begin(a);
+
+            int b0 = cs0->base_reg;
+            if (b0 < 0) { a_ldr(a, 4, X_CTX, offsetof(AngeloJitCtx, cont_items) + (size_t)c0 * 8U); }
+            else { a_mov(a, 4, b0); }
+            int b1 = cs1->base_reg;
+            if (b1 < 0) { a_ldr(a, 5, X_CTX, offsetof(AngeloJitCtx, cont_items) + (size_t)c1 * 8U); }
+            else { a_mov(a, 5, b1); }
+            a_add_lsl(a, 4, 4, X_RSTA, 3);
+            a_add_lsl(a, 5, 5, X_RSTA, 3);
+            a_mov(a, 6, X_RSTA); /* x6 = orig_start */
+
+            int u8_hdr = a->len;
+            a_cmp_imm(a, X_RLEN, 8);
+            int sk_u8_done = a_skip_begin(a);
+            a_subs_imm(a, X_TICK, X_TICK, 8);
+            int sk_brk8 = a_skip_begin(a);
+            a_mov_imm64(a, X_TICK, AJ_BREAKER_PERIOD);
+            a_ldr(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, eval_breaker_ptr));
+            a_ldr(a, X_TMP0, X_TMP0, 0);
+            a_ldr(a, X_TMP1, X_CTX, offsetof(AngeloJitCtx, expected_instr_ver));
+            a_cmp(a, X_TMP0, X_TMP1);
+            int sk_brk_ok = a_skip_begin(a);
+            a_cmp(a, X_RSTA, 6);
+            int sk_no_iv = a_skip_begin(a);
+            a_sub_imm(a, X_TMP0, X_RSTA, 1);
+            a_store_local(a, jc, iv, X_TMP0);
+            a_skip_end_bcond(a, sk_no_iv, CC_EQ);
+            a_b(a, LBL_DEOPT_HEADER);
+            a_skip_end_bcond(a, sk_brk_ok, CC_EQ);
+            a_skip_end_bcond(a, sk_brk8, CC_GT);
+
+            a_ldp_q_post(a, 0, 1, 4, 32);
+            a_ldp_q_post(a, 2, 3, 5, 32);
+            if (jc->unroll_op == 0) {
+                a_fmul_2d(a, 0, 0, 2);
+                a_fmul_2d(a, 1, 1, 3);
+            }
+            else {
+                a_fmul_2d(a, 0, 2, 0);
+                a_fmul_2d(a, 1, 3, 1);
+            }
+            a_ldp_q_post(a, 4, 5, 4, 32);
+            a_ldp_q_post(a, 6, 7, 5, 32);
+            if (jc->unroll_op == 0) {
+                a_fmul_2d(a, 4, 4, 6);
+                a_fmul_2d(a, 5, 5, 7);
+            }
+            else {
+                a_fmul_2d(a, 4, 6, 4);
+                a_fmul_2d(a, 5, 7, 5);
+            }
+            a_dup_d_lane1(a, 16, 0);
+            a_dup_d_lane1(a, 17, 1);
+            a_dup_d_lane1(a, 18, 4);
+            a_dup_d_lane1(a, 19, 5);
+            a_fadd(a, s_pin, s_pin, 0);
+            a_fadd(a, s_pin, s_pin, 16);
+            a_fadd(a, s_pin, s_pin, 1);
+            a_fadd(a, s_pin, s_pin, 17);
+            a_fadd(a, s_pin, s_pin, 4);
+            a_fadd(a, s_pin, s_pin, 18);
+            a_fadd(a, s_pin, s_pin, 5);
+            a_fadd(a, s_pin, s_pin, 19);
+            a_add_imm(a, X_RSTA, X_RSTA, 8);
+            a_sub_imm(a, X_RLEN, X_RLEN, 8);
+            int rel8 = u8_hdr - a->len;
+            a_emit(a, 0x14000000U | ((uint32_t)rel8 & 0x03FFFFFFU));
+
+            a_skip_end_bcond(a, sk_u8_done, CC_LT);
+            a_cmp(a, X_RSTA, 6);
+            int sk_no_iv2 = a_skip_begin(a);
+            a_sub_imm(a, X_TMP0, X_RSTA, 1);
+            a_store_local(a, jc, iv, X_TMP0);
+            a_skip_end_bcond(a, sk_no_iv2, CC_EQ);
+            a_skip_end_bcond(a, sk_lt8, CC_LT);
+            a_skip_end_bcond(a, sk_not1, CC_NE);
+        }
 
         int u4_hdr = a->len;
         a_cmp_imm(a, X_RLEN, 4);
@@ -4231,7 +7371,8 @@ a_emit_outer_unroll4(Arm64Asm *a, const AngeloJitCode *jc)
                 a_emit_unbox_obj_ex(a, X_TMP0, 1, D_TMP1, jc->hoist_pyfloat_reg, LBL_LOOP_HEADER);
             }
 
-            a_fmul(a, k, D_TMP0, D_TMP1);
+            if (jc->unroll_op == 0) a_fmul(a, k, D_TMP0, D_TMP1);
+            else a_fmul(a, k, D_TMP1, D_TMP0);
         }
         /* Commit 4 products in EXACT left-to-right IEEE-754 order */
         a_fadd(a, s_pin, s_pin, 0);
@@ -4282,6 +7423,170 @@ a_emit_outer_unroll4(Arm64Asm *a, const AngeloJitCode *jc)
         int back_rel = u4_hdr - a->len;
         a_emit(a, 0x14000000U | ((uint32_t)back_rel & 0x03FFFFFFU));
     }
+    else if (jc->unroll_kind == 4) {
+        /* AJ_LOOP_ZIP2 float dot product: 8x NEON FMUL.2D (for f64 arrays) + 4x unrolled fallback!
+         * Preserves 100% EXACT left-to-right FMUL -> FADD (NO auto-FMA, NO reassociation!). */
+        uint8_t s_loc = jc->unroll_acc_local;
+        uint8_t a_loc = jc->unroll_c0;
+        uint8_t b_loc = jc->unroll_c1;
+        int s_pin = jc->local_reg[s_loc];
+        if (s_pin < 0) return;
+
+        if (jc->iter0_sit_kind == AJ_SIT_ARRAY && jc->iter0_buf_fmt == AJ_BUF_F64 &&
+            jc->iter1_sit_kind == AJ_SIT_ARRAY && jc->iter1_buf_fmt == AJ_BUF_F64)
+        {
+            a_cmp_imm(a, X_RLEN, 8);
+            int sk_lt8 = a_skip_begin(a);
+            a_add_lsl(a, 4, X_RSTP, X_RSTA, 3); /* x4 = &buf0[idx0] */
+            a_ldr(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, iter1_idx_end));
+            a_sub(a, X_TMP0, X_TMP0, X_RLEN);
+            a_ldr(a, 5, X_CTX, offsetof(AngeloJitCtx, iter1_ptr));
+            a_add_lsl(a, 5, 5, X_TMP0, 3); /* x5 = &buf1[idx1] */
+            a_mov(a, 6, X_RSTA); /* x6 = orig_start */
+
+            int u8_hdr = a->len;
+            a_cmp_imm(a, X_RLEN, 8);
+            int sk_u8_done = a_skip_begin(a);
+            a_subs_imm(a, X_TICK, X_TICK, 8);
+            int sk_brk8 = a_skip_begin(a);
+            a_mov_imm64(a, X_TICK, AJ_BREAKER_PERIOD);
+            a_ldr(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, eval_breaker_ptr));
+            a_ldr(a, X_TMP0, X_TMP0, 0);
+            a_ldr(a, X_TMP1, X_CTX, offsetof(AngeloJitCtx, expected_instr_ver));
+            a_cmp(a, X_TMP0, X_TMP1);
+            int sk_brk_ok = a_skip_begin(a);
+            a_cmp(a, X_RSTA, 6);
+            int sk_no_ab = a_skip_begin(a);
+            a_sub_imm(a, X_TMP0, 4, 8);
+            a_ldr_d(a, D_TMP0, X_TMP0, 0);
+            a_store_local(a, jc, a_loc, D_TMP0);
+            a_sub_imm(a, X_TMP0, 5, 8);
+            a_ldr_d(a, D_TMP1, X_TMP0, 0);
+            a_store_local(a, jc, b_loc, D_TMP1);
+            a_skip_end_bcond(a, sk_no_ab, CC_EQ);
+            a_b(a, LBL_DEOPT_HEADER);
+            a_skip_end_bcond(a, sk_brk_ok, CC_EQ);
+            a_skip_end_bcond(a, sk_brk8, CC_GT);
+
+            a_ldp_q_post(a, 0, 1, 4, 32);
+            a_ldp_q_post(a, 2, 3, 5, 32);
+            if (jc->unroll_op == 0) {
+                a_fmul_2d(a, 0, 0, 2);
+                a_fmul_2d(a, 1, 1, 3);
+            }
+            else {
+                a_fmul_2d(a, 0, 2, 0);
+                a_fmul_2d(a, 1, 3, 1);
+            }
+            a_ldp_q_post(a, 4, 5, 4, 32);
+            a_ldp_q_post(a, 6, 7, 5, 32);
+            if (jc->unroll_op == 0) {
+                a_fmul_2d(a, 4, 4, 6);
+                a_fmul_2d(a, 5, 5, 7);
+            }
+            else {
+                a_fmul_2d(a, 4, 6, 4);
+                a_fmul_2d(a, 5, 7, 5);
+            }
+            a_dup_d_lane1(a, 16, 0);
+            a_dup_d_lane1(a, 17, 1);
+            a_dup_d_lane1(a, 18, 4);
+            a_dup_d_lane1(a, 19, 5);
+            a_fadd(a, s_pin, s_pin, 0);
+            a_fadd(a, s_pin, s_pin, 16);
+            a_fadd(a, s_pin, s_pin, 1);
+            a_fadd(a, s_pin, s_pin, 17);
+            a_fadd(a, s_pin, s_pin, 4);
+            a_fadd(a, s_pin, s_pin, 18);
+            a_fadd(a, s_pin, s_pin, 5);
+            a_fadd(a, s_pin, s_pin, 19);
+            a_add_imm(a, X_RSTA, X_RSTA, 8);
+            a_sub_imm(a, X_RLEN, X_RLEN, 8);
+            int rel8 = u8_hdr - a->len;
+            a_emit(a, 0x14000000U | ((uint32_t)rel8 & 0x03FFFFFFU));
+
+            a_skip_end_bcond(a, sk_u8_done, CC_LT);
+            a_cmp(a, X_RSTA, 6);
+            int sk_no_ab2 = a_skip_begin(a);
+            a_sub_imm(a, X_TMP0, 4, 8);
+            a_ldr_d(a, D_TMP0, X_TMP0, 0);
+            a_store_local(a, jc, a_loc, D_TMP0);
+            a_sub_imm(a, X_TMP0, 5, 8);
+            a_ldr_d(a, D_TMP1, X_TMP0, 0);
+            a_store_local(a, jc, b_loc, D_TMP1);
+            a_skip_end_bcond(a, sk_no_ab2, CC_EQ);
+            a_skip_end_bcond(a, sk_lt8, CC_LT);
+        }
+
+        int u4_hdr = a->len;
+        a_cmp_imm(a, X_RLEN, 4);
+        a_bcond(a, CC_LT, LBL_LOOP_HEADER);
+        a_subs_imm(a, X_TICK, X_TICK, 4);
+        int sk_ubrk = a_skip_begin(a);
+        a_mov_imm64(a, X_TICK, AJ_BREAKER_PERIOD);
+        a_ldr(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, eval_breaker_ptr));
+        a_ldr(a, X_TMP0, X_TMP0, 0);
+        a_ldr(a, X_TMP1, X_CTX, offsetof(AngeloJitCtx, expected_instr_ver));
+        a_cmp(a, X_TMP0, X_TMP1);
+        a_bcond(a, CC_NE, LBL_DEOPT_HEADER);
+        a_skip_end_bcond(a, sk_ubrk, CC_GT);
+
+        uint32_t sh0 = (jc->iter0_sit_kind == AJ_SIT_ARRAY && jc->iter0_buf_fmt == AJ_BUF_F32) ? 2U : 3U;
+        uint32_t sh1 = (jc->iter1_sit_kind == AJ_SIT_ARRAY && jc->iter1_buf_fmt == AJ_BUF_F32) ? 2U : 3U;
+        a_add_lsl(a, 4, X_RSTP, X_RSTA, sh0);
+        a_ldr(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, iter1_idx_end));
+        a_sub(a, X_TMP0, X_TMP0, X_RLEN);
+        a_ldr(a, 5, X_CTX, offsetof(AngeloJitCtx, iter1_ptr));
+        a_add_lsl(a, 5, 5, X_TMP0, sh1);
+
+        /* Load & unbox ALL 4 pairs BEFORE mutating s_pin, a_loc, b_loc, X_RSTA, or X_RLEN! */
+        for (int k = 0; k < 4; k++) {
+            if (jc->iter0_sit_kind == AJ_SIT_ARRAY) {
+                if (jc->iter0_buf_fmt == AJ_BUF_F64) {
+                    a_ldr_d(a, D_TMP0, 4, (size_t)k * 8U);
+                }
+                else {
+                    a_mov_imm64(a, X_TMP0, k);
+                    a_ldr_s_idx4(a, D_TMP0, 4, X_TMP0);
+                    a_fcvt_ds(a, D_TMP0, D_TMP0);
+                }
+            }
+            else {
+                a_ldr(a, X_TMP0, 4, (size_t)k * 8U);
+                a_emit_unbox_obj_ex(a, X_TMP0, 1, D_TMP0, jc->hoist_pyfloat_reg, LBL_LOOP_HEADER);
+            }
+            if (jc->iter1_sit_kind == AJ_SIT_ARRAY) {
+                if (jc->iter1_buf_fmt == AJ_BUF_F64) {
+                    a_ldr_d(a, D_TMP1, 5, (size_t)k * 8U);
+                }
+                else {
+                    a_mov_imm64(a, X_TMP0, k);
+                    a_ldr_s_idx4(a, D_TMP1, 5, X_TMP0);
+                    a_fcvt_ds(a, D_TMP1, D_TMP1);
+                }
+            }
+            else {
+                a_ldr(a, X_TMP0, 5, (size_t)k * 8U);
+                a_emit_unbox_obj_ex(a, X_TMP0, 1, D_TMP1, jc->hoist_pyfloat_reg, LBL_LOOP_HEADER);
+            }
+            if (jc->unroll_op == 0) a_fmul(a, k, D_TMP0, D_TMP1);
+            else a_fmul(a, k, D_TMP1, D_TMP0);
+            if (k == 3) {
+                a_fmov(a, 6, D_TMP0);
+                a_fmov(a, 7, D_TMP1);
+            }
+        }
+        a_fadd(a, s_pin, s_pin, 0);
+        a_fadd(a, s_pin, s_pin, 1);
+        a_fadd(a, s_pin, s_pin, 2);
+        a_fadd(a, s_pin, s_pin, 3);
+        a_store_local(a, jc, a_loc, 6);
+        a_store_local(a, jc, b_loc, 7);
+        a_add_imm(a, X_RSTA, X_RSTA, 4);
+        a_sub_imm(a, X_RLEN, X_RLEN, 4);
+        int back_rel = u4_hdr - a->len;
+        a_emit(a, 0x14000000U | ((uint32_t)back_rel & 0x03FFFFFFU));
+    }
 }
 
 /* Two-pass (pass 0 = analyze/type-infer, pass 1 = emit ARM64) for OSR loop [start_pc..end_pc). */
@@ -4315,7 +7620,7 @@ aj_compile_loop_pass(
     /* On emit pass, emit prologue + optional 4x unroll pre-header + outer loop header */
     if (a != NULL) {
         a_emit_loop_prologue(a, jc);
-        a_emit_outer_unroll4(a, jc);
+        a_emit_outer_unroll4(a, jc, code);
 
         /* Dedicated outer loop header label */
         a_bind_special(a, LBL_LOOP_HEADER);
@@ -4349,6 +7654,44 @@ aj_compile_loop_pass(
             a_add_imm(a, X_RSTA, X_RSTA, 1);
             a_sub_imm(a, X_RLEN, X_RLEN, 1);
         }
+        else if (jc->loop_kind == AJ_LOOP_SEQBUF) {
+            a_cmp_imm(a, X_RLEN, 0);
+            a_bcond(a, CC_LE, LBL_LOOP_DONE);
+            a_emit_seq_iter_load(a, jc, 0, jc->iter0_sit_kind, jc->iter0_buf_fmt,
+                                 jc->iter_elem_type, 0, LBL_DEOPT_HEADER);
+            a_emit_save_snapshot(a, jc);
+            a_add_imm(a, X_RSTA, X_RSTA, 1);
+            a_sub_imm(a, X_RLEN, X_RLEN, 1);
+        }
+        else if (jc->loop_kind == AJ_LOOP_ENUMERATE) {
+            int r_val0 = (jc->iter_elem_type == AJ_T_FLOAT) ? 0 : 1; /* i (TOS) */
+            a_cmp_imm(a, X_RLEN, 0);
+            a_bcond(a, CC_LE, LBL_LOOP_DONE);
+            /* Load/unbox x into reg 0 BEFORE mutating state (deopts cleanly on type mismatch) */
+            a_emit_seq_iter_load(a, jc, 0, jc->iter0_sit_kind, jc->iter0_buf_fmt,
+                                 jc->iter_elem_type, 0, LBL_DEOPT_HEADER);
+            /* Compute i = iter1_idx_end - X_RLEN into r_val0 */
+            a_ldr(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, iter1_idx_end));
+            a_sub(a, r_val0, X_TMP0, X_RLEN);
+            a_emit_save_snapshot(a, jc);
+            if (jc->iter0_sit_kind == AJ_SIT_RANGE) a_add(a, X_RSTA, X_RSTA, X_RSTP);
+            else a_add_imm(a, X_RSTA, X_RSTA, 1);
+            a_sub_imm(a, X_RLEN, X_RLEN, 1);
+        }
+        else if (jc->loop_kind == AJ_LOOP_ZIP2) {
+            int r_val0 = (jc->iter_elem_type == jc->iter1_elem_type) ? 1 : 0; /* a (TOS) */
+            a_cmp_imm(a, X_RLEN, 0);
+            a_bcond(a, CC_LE, LBL_LOOP_DONE);
+            /* Load/unbox BOTH elements BEFORE mutating state (clean deopt on type mismatch) */
+            a_emit_seq_iter_load(a, jc, 0, jc->iter0_sit_kind, jc->iter0_buf_fmt,
+                                 jc->iter_elem_type, r_val0, LBL_DEOPT_HEADER);
+            a_emit_seq_iter_load(a, jc, 1, jc->iter1_sit_kind, jc->iter1_buf_fmt,
+                                 jc->iter1_elem_type, 0, LBL_DEOPT_HEADER);
+            a_emit_save_snapshot(a, jc);
+            if (jc->iter0_sit_kind == AJ_SIT_RANGE) a_add(a, X_RSTA, X_RSTA, X_RSTP);
+            else a_add_imm(a, X_RSTA, X_RSTA, 1);
+            a_sub_imm(a, X_RLEN, X_RLEN, 1);
+        }
         else {
             a_emit_save_snapshot(a, jc);
         }
@@ -4356,16 +7699,61 @@ aj_compile_loop_pass(
 
     int pc = start_pc;
     if (jc->loop_kind == AJ_LOOP_RANGE || jc->loop_kind == AJ_LOOP_LIST ||
-        jc->loop_kind == AJ_LOOP_TUPLE)
+        jc->loop_kind == AJ_LOOP_TUPLE || jc->loop_kind == AJ_LOOP_SEQBUF)
     {
         memset(&stk[0], 0, sizeof(AJStackVal));
         stk[0].type = (jc->loop_kind == AJ_LOOP_RANGE) ? AJ_T_INT : jc->iter_elem_type;
         stk[0].iv_loop_id = (jc->loop_kind == AJ_LOOP_RANGE && jc->outer_iv_local != 0xFF) ? 0 : -1;
+        stk[0].is_fresh = (jc->loop_kind == AJ_LOOP_RANGE || jc->loop_kind == AJ_LOOP_SEQBUF) ? 1 : 0;
         sreg[0] = 0;
         sp = 1;
         pc += aj_instr_size(bc[start_pc].op.code);
         if (jc->loop_kind == AJ_LOOP_LIST || jc->loop_kind == AJ_LOOP_TUPLE) {
             if (jc->iter_elem_type == AJ_T_FLOAT) jc->uses_pyfloat_type = 1;
+            else jc->uses_pylong_type = 1;
+        }
+    }
+    else if (jc->loop_kind == AJ_LOOP_ENUMERATE) {
+        int p_unp = start_pc + aj_instr_size(bc[start_pc].op.code);
+        if (p_unp >= end_pc) return 0;
+        memset(&stk[0], 0, sizeof(AJStackVal));
+        memset(&stk[1], 0, sizeof(AJStackVal));
+        stk[0].type = jc->iter_elem_type; /* val1 = x (below TOS) */
+        stk[0].iv_loop_id = -1;
+        stk[0].is_fresh = (jc->iter0_sit_kind != AJ_SIT_LIST && jc->iter0_sit_kind != AJ_SIT_TUPLE) ? 1 : 0;
+        sreg[0] = 0;
+        stk[1].type = AJ_T_INT;           /* val0 = i (TOS) */
+        stk[1].iv_loop_id = -1;
+        stk[1].is_fresh = 1;
+        sreg[1] = (jc->iter_elem_type == AJ_T_FLOAT) ? 0 : 1;
+        sp = 2;
+        pc = p_unp + aj_instr_size(bc[p_unp].op.code);
+        if (jc->iter0_sit_kind == AJ_SIT_LIST || jc->iter0_sit_kind == AJ_SIT_TUPLE) {
+            if (jc->iter_elem_type == AJ_T_FLOAT) jc->uses_pyfloat_type = 1;
+            else jc->uses_pylong_type = 1;
+        }
+    }
+    else if (jc->loop_kind == AJ_LOOP_ZIP2) {
+        int p_unp = start_pc + aj_instr_size(bc[start_pc].op.code);
+        if (p_unp >= end_pc) return 0;
+        memset(&stk[0], 0, sizeof(AJStackVal));
+        memset(&stk[1], 0, sizeof(AJStackVal));
+        stk[0].type = jc->iter1_elem_type; /* val1 = b (below TOS) */
+        stk[0].iv_loop_id = -1;
+        stk[0].is_fresh = (jc->iter1_sit_kind != AJ_SIT_LIST && jc->iter1_sit_kind != AJ_SIT_TUPLE) ? 1 : 0;
+        sreg[0] = 0;
+        stk[1].type = jc->iter_elem_type;  /* val0 = a (TOS) */
+        stk[1].iv_loop_id = -1;
+        stk[1].is_fresh = (jc->iter0_sit_kind != AJ_SIT_LIST && jc->iter0_sit_kind != AJ_SIT_TUPLE) ? 1 : 0;
+        sreg[1] = (jc->iter_elem_type == jc->iter1_elem_type) ? 1 : 0;
+        sp = 2;
+        pc = p_unp + aj_instr_size(bc[p_unp].op.code);
+        if (jc->iter0_sit_kind == AJ_SIT_LIST || jc->iter0_sit_kind == AJ_SIT_TUPLE) {
+            if (jc->iter_elem_type == AJ_T_FLOAT) jc->uses_pyfloat_type = 1;
+            else jc->uses_pylong_type = 1;
+        }
+        if (jc->iter1_sit_kind == AJ_SIT_LIST || jc->iter1_sit_kind == AJ_SIT_TUPLE) {
+            if (jc->iter1_elem_type == AJ_T_FLOAT) jc->uses_pyfloat_type = 1;
             else jc->uses_pylong_type = 1;
         }
     }
@@ -4433,14 +7821,32 @@ aj_compile_loop_pass(
                 int64_t last = (int64_t)((__int128)rit->start + (__int128)(rit->len - 1) * (__int128)rit->step);
                 live_outer_min = (rit->step >= 0) ? (int64_t)rit->start : last;
                 live_outer_max = (rit->step >= 0) ? last : (int64_t)rit->start;
-                if (live_outer_min >= 0) {
-                    live_outer_range_ok = 1;
-                }
+                live_outer_range_ok = 1;
             }
         }
     }
 
     int reachable = 1;
+    uint8_t is_tgt[AJ_MAX_BC_LEN + 1];
+    memset(is_tgt, 0, (size_t)(region_len + 1));
+    for (int spc = start_pc; spc < end_pc; ) {
+        uint8_t sop = bc[spc].op.code;
+        int ssz = aj_instr_size(sop);
+        if (sop == EXTENDED_ARG) return 0;
+        int t = -1;
+        if (sop == POP_JUMP_IF_FALSE || sop == POP_JUMP_IF_TRUE || sop == JUMP_FORWARD)
+            t = spc + ssz + (int)bc[spc].op.arg;
+        else if (sop == JUMP_BACKWARD || sop == JUMP_BACKWARD_NO_INTERRUPT)
+            t = spc + ssz - (int)bc[spc].op.arg;
+        else if (sop == FOR_ITER || sop == FOR_ITER_RANGE)
+            t = spc + 2 + (int)bc[spc].op.arg + 2;
+        if (t >= start_pc && t <= end_pc) is_tgt[t - start_pc] = 1;
+        spc += ssz;
+    }
+    if (jc->loop_kind == AJ_LOOP_ENUMERATE || jc->loop_kind == AJ_LOOP_ZIP2) {
+        int p_unp = start_pc + aj_instr_size(bc[start_pc].op.code);
+        if (p_unp >= end_pc || is_tgt[p_unp - start_pc]) return 0;
+    }
 
     while (pc < end_pc) {
         int rel = pc - start_pc;
@@ -4559,6 +7965,7 @@ aj_compile_loop_pass(
                 memset(&stk[sp], 0, sizeof(AJStackVal));
                 stk[sp].type = lt;
                 stk[sp].local_idx = idx;
+                stk[sp].is_local = 1;
                 stk[sp].iv_loop_id = -1;
                 if (lt == AJ_T_INT) {
                     if (idx == jc->outer_iv_local) {
@@ -4575,6 +7982,10 @@ aj_compile_loop_pass(
                         }
                     }
                 }
+                stk[sp].is_fresh = ((cur_lid < 0 && (jc->local_fresh_mask & (1U << idx)) != 0) ||
+                                    (cur_lid >= 0 && jc->inner_loops[cur_lid].is_for_range &&
+                                     jc->inner_loops[cur_lid].iv_local == idx &&
+                                     jc->inner_loops[cur_lid].iv_single_read)) ? 1 : 0;
                 if (lt == AJ_T_LIST || lt == AJ_T_TUPLE || lt == AJ_T_BUFFER) {
                     uint8_t bfmt = AJ_BUF_NONE, et = AJ_T_UNDEF;
                     PyTypeObject *btp = NULL;
@@ -4763,6 +8174,7 @@ aj_compile_loop_pass(
             memset(&stk[sp], 0, sizeof(AJStackVal));
             stk[sp].type = lt;
             stk[sp].local_idx = ld;
+            stk[sp].is_local = 1;
             stk[sp].iv_loop_id = -1;
             if (lt == AJ_T_INT) {
                 if (ld == jc->outer_iv_local) stk[sp].iv_loop_id = 0;
@@ -4777,6 +8189,10 @@ aj_compile_loop_pass(
                     }
                 }
             }
+            stk[sp].is_fresh = ((cur_lid < 0 && (jc->local_fresh_mask & (1U << ld)) != 0) ||
+                                (cur_lid >= 0 && jc->inner_loops[cur_lid].is_for_range &&
+                                 jc->inner_loops[cur_lid].iv_local == ld &&
+                                 jc->inner_loops[cur_lid].iv_single_read)) ? 1 : 0;
             int rx = 0, rd = 0;
             for (int k = 0; k < sp; k++) {
                 if (stk[k].type == AJ_T_FLOAT && sreg[k] >= rd) rd = sreg[k] + 1;
@@ -4867,6 +8283,10 @@ aj_compile_loop_pass(
 
         case COPY: {
             if (arg == 0 || arg > sp || sp >= AJ_MAX_STACK) return 0;
+            /* Duplicating a stack value means a single CPython object would be shared
+             * across both uses (e.g. walrus `[(y := x*2) for x in xs]`), so clear is_fresh
+             * on both source and copy to preserve exact `is` identity in LIST_APPEND! */
+            stk[sp - arg].is_fresh = 0;
             AJStackVal src = stk[sp - arg];
             stk[sp] = src;
             if (src.type == AJ_T_FLOAT) {
@@ -4905,8 +8325,8 @@ aj_compile_loop_pass(
         case UNARY_NEGATIVE: {
             if (sp < 1) return 0;
             AJStackVal *v = &stk[sp - 1];
-            v->is_const_i64 = 0;
-            v->iv_loop_id = -1;
+            aj_clear_val_meta(v);
+            v->is_fresh = 1;
             if (v->type == AJ_T_FLOAT) {
                 if (a != NULL) a_fneg(a, sreg[sp - 1], sreg[sp - 1]);
             }
@@ -4928,8 +8348,8 @@ aj_compile_loop_pass(
             if (sp < 1) return 0;
             AJStackVal *v = &stk[sp - 1];
             if (v->type != AJ_T_INT) return 0;
-            v->is_const_i64 = 0;
-            v->iv_loop_id = -1;
+            aj_clear_val_meta(v);
+            v->is_fresh = 1;
             if (a != NULL) a_mvn(a, sreg[sp - 1], sreg[sp - 1]);
             break;
         }
@@ -4937,8 +8357,8 @@ aj_compile_loop_pass(
         case UNARY_NOT: {
             if (sp < 1) return 0;
             AJStackVal v = stk[sp - 1];
-            stk[sp - 1].is_const_i64 = 0;
-            stk[sp - 1].iv_loop_id = -1;
+            aj_clear_val_meta(&stk[sp - 1]);
+            stk[sp - 1].is_fresh = 1;
             if (v.type == AJ_T_FLOAT) {
                 if (next_x > 7) return 0;
                 if (a != NULL) {
@@ -4999,6 +8419,7 @@ aj_compile_loop_pass(
                 memset(&stk[sp], 0, sizeof(AJStackVal));
                 stk[sp].type = AJ_T_FLOAT;
                 stk[sp].iv_loop_id = -1;
+                stk[sp].is_fresh = 1;
                 sreg[sp] = dst_d;
                 sp++;
             }
@@ -5006,17 +8427,56 @@ aj_compile_loop_pass(
                      (rhs.type == AJ_T_INT || rhs.type == AJ_T_BOOL))
             {
                 if (base_op == NB_POWER || base_op == NB_MATRIX_MULTIPLY) return 0;
-                if (base_op != NB_AND && base_op != NB_OR && base_op != NB_XOR) {
+                int no_fault = (base_op == NB_AND || base_op == NB_OR || base_op == NB_XOR ||
+                                (base_op == NB_RSHIFT && rhs.is_const_i64 && rhs.const_i64 >= 0));
+                if (!no_fault) {
                     AJ_RECORD_FAULT(pc);
                 }
                 if (a != NULL) {
-                    if (!a_emit_int_binop(a, base_op, lr, lr, rr, deopt_lbl)) return 0;
+                    if (!a_emit_int_binop_ex(a, base_op, lr, lr, rr,
+                                             rhs.is_const_i64, rhs.const_i64, deopt_lbl))
+                        return 0;
                 }
                 memset(&stk[sp], 0, sizeof(AJStackVal));
                 stk[sp].type = (lhs.type == AJ_T_BOOL && rhs.type == AJ_T_BOOL &&
                                 (base_op == NB_AND || base_op == NB_OR || base_op == NB_XOR))
                                ? AJ_T_BOOL : AJ_T_INT;
                 stk[sp].iv_loop_id = -1;
+                stk[sp].is_fresh = 1;
+                /* Track loop-invariant affine expressions: base + iv, iv + base, iv +/- const */
+                if (stk[sp].type == AJ_T_INT) {
+                    if (base_op == NB_ADD && lhs.iv_loop_id >= 0 &&
+                        lhs.affine_base_p1 == 0 && lhs.affine_const_off == 0)
+                    {
+                        if (rhs.is_local && aj_is_invariant_int_local(jc, lhs.iv_loop_id, rhs.local_idx)) {
+                            stk[sp].iv_loop_id = lhs.iv_loop_id;
+                            stk[sp].affine_base_p1 = (uint8_t)(rhs.local_idx + 1U);
+                        }
+                        else if (rhs.is_const_i64 && rhs.const_i64 >= -1048576 && rhs.const_i64 <= 1048576) {
+                            stk[sp].iv_loop_id = lhs.iv_loop_id;
+                            stk[sp].affine_const_off = (int32_t)rhs.const_i64;
+                        }
+                    }
+                    else if (base_op == NB_ADD && rhs.iv_loop_id >= 0 &&
+                             rhs.affine_base_p1 == 0 && rhs.affine_const_off == 0)
+                    {
+                        if (lhs.is_local && aj_is_invariant_int_local(jc, rhs.iv_loop_id, lhs.local_idx)) {
+                            stk[sp].iv_loop_id = rhs.iv_loop_id;
+                            stk[sp].affine_base_p1 = (uint8_t)(lhs.local_idx + 1U);
+                        }
+                        else if (lhs.is_const_i64 && lhs.const_i64 >= -1048576 && lhs.const_i64 <= 1048576) {
+                            stk[sp].iv_loop_id = rhs.iv_loop_id;
+                            stk[sp].affine_const_off = (int32_t)lhs.const_i64;
+                        }
+                    }
+                    else if (base_op == NB_SUBTRACT && lhs.iv_loop_id >= 0 &&
+                             lhs.affine_base_p1 == 0 && lhs.affine_const_off == 0 &&
+                             rhs.is_const_i64 && rhs.const_i64 >= -1048576 && rhs.const_i64 <= 1048576)
+                    {
+                        stk[sp].iv_loop_id = lhs.iv_loop_id;
+                        stk[sp].affine_const_off = (int32_t)(-rhs.const_i64);
+                    }
+                }
                 sreg[sp] = lr;
                 sp++;
             }
@@ -5052,6 +8512,59 @@ aj_compile_loop_pass(
             }
             int cc = aj_cmp_to_arm_cc(cmp_op, is_flt);
             if (cc < 0) return 0;
+
+            /* Fuse COMPARE_OP* + POP_JUMP_IF_FALSE/TRUE when POP_JUMP is not a branch target */
+            int next_pc = pc + sz;
+            int fused_j = (next_pc < end_pc && !is_tgt[next_pc - start_pc] &&
+                           (bc[next_pc].op.code == POP_JUMP_IF_FALSE ||
+                            bc[next_pc].op.code == POP_JUMP_IF_TRUE));
+            if (fused_j) {
+                uint8_t jop = bc[next_pc].op.code;
+                int jsz = aj_instr_size(jop);
+                int target_pc = next_pc + jsz + (int)bc[next_pc].op.arg;
+                int is_exit = (target_pc >= end_pc);
+                if (!is_exit) {
+                    int trel = target_pc - start_pc;
+                    if (trel < 0 || trel > region_len) return 0;
+                    if (!aj_merge_edge(seen_sp, merge_stk, merge_sreg, NULL, trel, sp, stk, sreg, 0)) {
+                        return 0;
+                    }
+                }
+                else if (sp != 0) {
+                    return 0;
+                }
+                if (a != NULL) {
+                    if (is_flt) {
+                        int dl = (lhs.type == AJ_T_FLOAT) ? lr : D_TMP0;
+                        int dr = (rhs.type == AJ_T_FLOAT) ? rr : D_TMP1;
+                        if (lhs.type == AJ_T_INT) a_emit_scvtf_exact(a, dl, lr, deopt_lbl);
+                        else if (lhs.type == AJ_T_BOOL) a_scvtf(a, dl, lr);
+                        if (rhs.type == AJ_T_INT) a_emit_scvtf_exact(a, dr, rr, deopt_lbl);
+                        else if (rhs.type == AJ_T_BOOL) a_scvtf(a, dr, rr);
+                        a_fcmp(a, dl, dr);
+                    }
+                    else if (rhs.is_const_i64 && rhs.const_i64 >= 0 && rhs.const_i64 < 4096) {
+                        a_cmp_imm(a, lr, (uint32_t)rhs.const_i64);
+                    }
+                    else {
+                        a_cmp(a, lr, rr);
+                    }
+                    int bcc = (jop == POP_JUMP_IF_TRUE) ? cc : (cc ^ 1);
+                    if (is_exit) {
+                        int sk_exit = a_skip_begin(a);
+                        a_mov_imm64(a, X_TMP0, target_pc);
+                        a_str(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, exit_pc));
+                        a_b(a, LBL_LOOP_BREAK);
+                        a_skip_end_bcond(a, sk_exit, bcc ^ 1);
+                    }
+                    else {
+                        a_bcond(a, bcc, target_pc - start_pc);
+                    }
+                }
+                sz += jsz;
+                break;
+            }
+
             int dst_x = (!is_flt) ? lr : next_x;
             if (dst_x > 7) return 0;
             if (a != NULL) {
@@ -5064,6 +8577,9 @@ aj_compile_loop_pass(
                     else if (rhs.type == AJ_T_BOOL) a_scvtf(a, dr, rr);
                     a_fcmp(a, dl, dr);
                 }
+                else if (rhs.is_const_i64 && rhs.const_i64 >= 0 && rhs.const_i64 < 4096) {
+                    a_cmp_imm(a, lr, (uint32_t)rhs.const_i64);
+                }
                 else {
                     a_cmp(a, lr, rr);
                 }
@@ -5072,6 +8588,7 @@ aj_compile_loop_pass(
             memset(&stk[sp], 0, sizeof(AJStackVal));
             stk[sp].type = AJ_T_BOOL;
             stk[sp].iv_loop_id = -1;
+            stk[sp].is_fresh = 1;
             sreg[sp] = dst_x;
             sp++;
             break;
@@ -5082,8 +8599,8 @@ aj_compile_loop_pass(
         case TO_BOOL_BOOL: {
             if (sp < 1) return 0;
             AJStackVal v = stk[sp - 1];
-            stk[sp - 1].is_const_i64 = 0;
-            stk[sp - 1].iv_loop_id = -1;
+            aj_clear_val_meta(&stk[sp - 1]);
+            stk[sp - 1].is_fresh = 1;
             if (v.type == AJ_T_BOOL) {
                 /* already 0 or 1 */
             }
@@ -5144,27 +8661,74 @@ aj_compile_loop_pass(
             }
             if (etype == AJ_T_UNDEF) return 0;
 
-            /* Loop-invariant BCE eligibility */
+            /* Loop-invariant BCE eligibility (both bare cont[iv] and affine cont[base + iv + off]) */
             int is_bce = 0;
+            int is_affine = (idxv.affine_base_p1 != 0 || idxv.affine_const_off != 0);
+            int8_t abase = (idxv.affine_base_p1 != 0) ? (int8_t)(idxv.affine_base_p1 - 1) : -1;
             if (idxv.iv_loop_id == 0) {
-                if (a == NULL) {
-                    if (live_outer_range_ok && live_clen >= 0 && live_outer_max < live_clen) {
-                        jc->outer_bce_cont_mask |= (uint8_t)(1U << objv.cont_idx);
+                if (!is_affine) {
+                    if (a == NULL) {
+                        if (live_outer_range_ok && live_outer_min >= 0 &&
+                            live_clen >= 0 && live_outer_max < live_clen)
+                        {
+                            jc->outer_bce_cont_mask |= (uint8_t)(1U << objv.cont_idx);
+                            is_bce = 1;
+                        }
+                    }
+                    else if ((jc->outer_bce_cont_mask & (1U << objv.cont_idx)) != 0) {
                         is_bce = 1;
                     }
                 }
-                else if ((jc->outer_bce_cont_mask & (1U << objv.cont_idx)) != 0) {
-                    is_bce = 1;
+                else {
+                    if (a == NULL) {
+                        int64_t live_bv = 0;
+                        int bv_ok = (abase < 0) ? 1 : aj_unbox_i64(frame->localsplus[abase], &live_bv);
+                        if (live_outer_range_ok && bv_ok && live_clen >= 0) {
+                            __int128 lo = (__int128)live_bv + (__int128)idxv.affine_const_off + (__int128)live_outer_min;
+                            __int128 hi = (__int128)live_bv + (__int128)idxv.affine_const_off + (__int128)live_outer_max;
+                            if (lo >= 0 && hi < (__int128)live_clen &&
+                                aj_add_affine_bce(jc->outer_affine_bce, &jc->n_outer_affine_bce,
+                                                  objv.cont_idx, abase, idxv.affine_const_off))
+                            {
+                                if (abase >= 0) jc->local_read[abase] = 1;
+                                is_bce = 1;
+                            }
+                        }
+                    }
+                    else if (aj_has_affine_bce(jc->outer_affine_bce, jc->n_outer_affine_bce,
+                                               objv.cont_idx, abase, idxv.affine_const_off))
+                    {
+                        is_bce = 1;
+                    }
                 }
             }
             else if (idxv.iv_loop_id > 0) {
                 int iv_lid = idxv.iv_loop_id - 1;
-                if (a == NULL) {
-                    jc->inner_loops[iv_lid].bce_cont_mask |= (uint8_t)(1U << objv.cont_idx);
-                    is_bce = 1;
+                if (!is_affine) {
+                    if (a == NULL) {
+                        jc->inner_loops[iv_lid].bce_cont_mask |= (uint8_t)(1U << objv.cont_idx);
+                        is_bce = 1;
+                    }
+                    else if ((jc->inner_loops[iv_lid].bce_cont_mask & (1U << objv.cont_idx)) != 0) {
+                        is_bce = 1;
+                    }
                 }
-                else if ((jc->inner_loops[iv_lid].bce_cont_mask & (1U << objv.cont_idx)) != 0) {
-                    is_bce = 1;
+                else {
+                    if (a == NULL) {
+                        if (aj_add_affine_bce(jc->inner_loops[iv_lid].affine_bce,
+                                              &jc->inner_loops[iv_lid].n_affine_bce,
+                                              objv.cont_idx, abase, idxv.affine_const_off))
+                        {
+                            if (abase >= 0) jc->local_read[abase] = 1;
+                            is_bce = 1;
+                        }
+                    }
+                    else if (aj_has_affine_bce(jc->inner_loops[iv_lid].affine_bce,
+                                               jc->inner_loops[iv_lid].n_affine_bce,
+                                               objv.cont_idx, abase, idxv.affine_const_off))
+                    {
+                        is_bce = 1;
+                    }
                 }
             }
 
@@ -5186,6 +8750,7 @@ aj_compile_loop_pass(
             memset(&stk[sp], 0, sizeof(AJStackVal));
             stk[sp].type = etype;
             stk[sp].iv_loop_id = -1;
+            stk[sp].is_fresh = (objv.type == AJ_T_BUFFER) ? 1 : 0;
             sreg[sp] = dst;
             sp++;
             break;
@@ -5218,8 +8783,10 @@ aj_compile_loop_pass(
                 }
             }
 
-            /* Check BCE eligibility */
+            /* Check BCE eligibility (bare cont[iv] or affine cont[base + iv + off]) */
             int is_bce = 0;
+            int is_affine = (idxv.affine_base_p1 != 0 || idxv.affine_const_off != 0);
+            int8_t abase = (idxv.affine_base_p1 != 0) ? (int8_t)(idxv.affine_base_p1 - 1) : -1;
             if (idxv.iv_loop_id == 0) {
                 if (a == NULL) {
                     PyObject *cobj = aj_resolve_source_obj(jc, tstate, frame, cs->src_kind, cs->src_idx);
@@ -5231,23 +8798,66 @@ aj_compile_loop_pass(
                             aj_probe_buffer_info(tstate, cobj, &bf, &live_clen);
                         }
                     }
-                    if (live_outer_range_ok && live_clen >= 0 && live_outer_max < live_clen) {
-                        jc->outer_bce_cont_mask |= (uint8_t)(1U << objv.cont_idx);
-                        is_bce = 1;
+                    if (!is_affine) {
+                        if (live_outer_range_ok && live_outer_min >= 0 &&
+                            live_clen >= 0 && live_outer_max < live_clen)
+                        {
+                            jc->outer_bce_cont_mask |= (uint8_t)(1U << objv.cont_idx);
+                            is_bce = 1;
+                        }
+                    }
+                    else {
+                        int64_t live_bv = 0;
+                        int bv_ok = (abase < 0) ? 1 : aj_unbox_i64(frame->localsplus[abase], &live_bv);
+                        if (live_outer_range_ok && bv_ok && live_clen >= 0) {
+                            __int128 lo = (__int128)live_bv + (__int128)idxv.affine_const_off + (__int128)live_outer_min;
+                            __int128 hi = (__int128)live_bv + (__int128)idxv.affine_const_off + (__int128)live_outer_max;
+                            if (lo >= 0 && hi < (__int128)live_clen &&
+                                aj_add_affine_bce(jc->outer_affine_bce, &jc->n_outer_affine_bce,
+                                                  objv.cont_idx, abase, idxv.affine_const_off))
+                            {
+                                if (abase >= 0) jc->local_read[abase] = 1;
+                                is_bce = 1;
+                            }
+                        }
                     }
                 }
-                else if ((jc->outer_bce_cont_mask & (1U << objv.cont_idx)) != 0) {
-                    is_bce = 1;
+                else if (!is_affine) {
+                    if ((jc->outer_bce_cont_mask & (1U << objv.cont_idx)) != 0) is_bce = 1;
+                }
+                else {
+                    if (aj_has_affine_bce(jc->outer_affine_bce, jc->n_outer_affine_bce,
+                                          objv.cont_idx, abase, idxv.affine_const_off))
+                        is_bce = 1;
                 }
             }
             else if (idxv.iv_loop_id > 0) {
                 int iv_lid = idxv.iv_loop_id - 1;
-                if (a == NULL) {
-                    jc->inner_loops[iv_lid].bce_cont_mask |= (uint8_t)(1U << objv.cont_idx);
-                    is_bce = 1;
+                if (!is_affine) {
+                    if (a == NULL) {
+                        jc->inner_loops[iv_lid].bce_cont_mask |= (uint8_t)(1U << objv.cont_idx);
+                        is_bce = 1;
+                    }
+                    else if ((jc->inner_loops[iv_lid].bce_cont_mask & (1U << objv.cont_idx)) != 0) {
+                        is_bce = 1;
+                    }
                 }
-                else if ((jc->inner_loops[iv_lid].bce_cont_mask & (1U << objv.cont_idx)) != 0) {
-                    is_bce = 1;
+                else {
+                    if (a == NULL) {
+                        if (aj_add_affine_bce(jc->inner_loops[iv_lid].affine_bce,
+                                              &jc->inner_loops[iv_lid].n_affine_bce,
+                                              objv.cont_idx, abase, idxv.affine_const_off))
+                        {
+                            if (abase >= 0) jc->local_read[abase] = 1;
+                            is_bce = 1;
+                        }
+                    }
+                    else if (aj_has_affine_bce(jc->inner_loops[iv_lid].affine_bce,
+                                               jc->inner_loops[iv_lid].n_affine_bce,
+                                               objv.cont_idx, abase, idxv.affine_const_off))
+                    {
+                        is_bce = 1;
+                    }
                 }
             }
 
@@ -5471,6 +9081,9 @@ aj_compile_loop_pass(
                     int pc1 = pc + sz;
                     if (pc1 >= end_pc || bc[pc1].op.code != GET_ITER) return 0;
                     int pc2 = pc1 + aj_instr_size(GET_ITER);
+                    while (pc2 < end_pc && bc[pc2].op.code == GET_ITER) {
+                        pc2 += aj_instr_size(GET_ITER);
+                    }
                     if (pc2 >= end_pc || (bc[pc2].op.code != FOR_ITER && bc[pc2].op.code != FOR_ITER_RANGE))
                         return 0;
                     int tgt_lid = -1;
@@ -5498,7 +9111,7 @@ aj_compile_loop_pass(
                         jc->inner_loops[tgt_lid].is_unit_step = 1;
                     }
                     if (a != NULL) {
-                        a_emit_vrange_setup(a, jc->inner_loops[tgt_lid].depth, nargs,
+                        a_emit_vrange_setup(a, jc->inner_loops[tgt_lid].depth, 0, nargs,
                                             &sreg[mpos + 2], deopt_lbl);
                     }
                     sp = mpos;
@@ -5520,6 +9133,15 @@ aj_compile_loop_pass(
                     return 0;
                 }
                 if (intr_faulted) AJ_RECORD_FAULT(pc);
+                if (iid == AJ_INT_LEN || iid == AJ_INT_MATH_SQRT || iid == AJ_INT_MATH_FABS ||
+                    iid == AJ_INT_MATH_FMA ||
+                    ((iid == AJ_INT_MATH_FLOOR || iid == AJ_INT_MATH_CEIL ||
+                      iid == AJ_INT_MATH_TRUNC || iid == AJ_INT_INT) &&
+                     nargs == 1 && stk[mpos + 2].type != AJ_T_INT) ||
+                    (iid == AJ_INT_FLOAT && nargs == 1 && stk[mpos + 2].type != AJ_T_FLOAT))
+                {
+                    retv.is_fresh = 1;
+                }
                 sp = mpos;
                 stk[sp] = retv;
                 sreg[sp] = rreg;
@@ -5575,14 +9197,63 @@ aj_compile_loop_pass(
         }
 
         case GET_ITER: {
-            if (sp < 1 || stk[sp - 1].type != AJ_T_VRANGE) return 0;
+            if (sp < 1) return 0;
+            if (stk[sp - 1].type == AJ_T_VRANGE_IT) {
+                /* Redundant GET_ITER emitted by CPython 3.13 for nested comprehensions */
+                break;
+            }
+            if (stk[sp - 1].type != AJ_T_VRANGE) return 0;
             uint8_t lid = stk[sp - 1].inner_lid;
             if (a != NULL) {
                 /* Emit inner-loop-invariant BCE check ONCE before entering inner FOR_ITER! */
-                a_emit_inner_bce_guard(a, &jc->inner_loops[lid], (int)lid);
+                a_emit_inner_bce_guard(a, jc, &jc->inner_loops[lid], (int)lid);
+                if (jc->inner_loops[lid].vec.kind != AJ_VEC_NONE) {
+                    a_emit_vec_preloop(a, jc, &jc->inner_loops[lid].vec, (int)lid);
+                }
             }
             stk[sp - 1].type = AJ_T_VRANGE_IT;
             stk[sp - 1].inner_lid = lid;
+            break;
+        }
+
+        case LIST_APPEND: {
+            /* PEP 709 inline list comprehension: (list, unused[arg-1], v -- list, unused[arg-1]).
+             * Outer loop MUST be a FOR_ITER* loop (outer iter is at sp_hdr[-1], list at sp_hdr[-2]),
+             * and every stack item below `v` MUST be an inner AJ_T_VRANGE_IT (zero live caller-saved
+             * expression regs across BLR, AND exact stack distance arg == sp + 1!). */
+            if (jc->loop_kind == AJ_LOOP_WHILE || sp < 1 || (int)arg != sp + 1) return 0;
+            for (int k = 0; k < sp - 1; k++) {
+                if (stk[k].type != AJ_T_VRANGE_IT) return 0;
+            }
+            AJStackVal v = stk[--sp];
+            int vr = sreg[sp];
+            if (v.type != AJ_T_FLOAT && v.type != AJ_T_INT && v.type != AJ_T_BOOL) return 0;
+            /* Preserve CPython `is` object identity & memory footprint: only JIT LIST_APPEND
+             * when CPython itself allocates a fresh object (or bool singleton), NOT pass-through
+             * elements from a list/tuple/const/unmodified local (e.g. `[x for x in float_list]`). */
+            if (v.type != AJ_T_BOOL && !v.is_fresh) return 0;
+            jc->has_list_append = 1;
+            AJ_RECORD_MEM_MUT(pc);
+            AJ_RECORD_FAULT(pc);
+            if (a != NULL) {
+                if (v.type == AJ_T_FLOAT) {
+                    if (vr != 0) a_fmov(a, 0, vr);
+                    a_ldr(a, 0, X_CTX, offsetof(AngeloJitCtx, append_list));
+                    a_ldr(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, append_fn_f64));
+                }
+                else if (v.type == AJ_T_INT) {
+                    if (vr != 1) a_mov(a, 1, vr);
+                    a_ldr(a, 0, X_CTX, offsetof(AngeloJitCtx, append_list));
+                    a_ldr(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, append_fn_i64));
+                }
+                else {
+                    if (vr != 1) a_mov(a, 1, vr);
+                    a_ldr(a, 0, X_CTX, offsetof(AngeloJitCtx, append_list));
+                    a_ldr(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, append_fn_bool));
+                }
+                a_blr(a, X_TMP0);
+                a_cbnz(a, 0, deopt_lbl);
+            }
             break;
         }
 
@@ -5804,6 +9475,15 @@ aj_compile_loop_pass(
         }
 
         aj_detect_outer_unroll(jc, code, start_pc, end_pc);
+        if (jc->unroll_kind == 0) {
+            aj_detect_vec_kernel(jc, code, start_pc, end_pc, -1, &jc->outer_vec);
+        }
+        for (int li = 0; li < jc->n_inner_loops; li++) {
+            AJInnerLoop *il = &jc->inner_loops[li];
+            if (il->is_for_range) {
+                aj_detect_vec_kernel(jc, code, il->hdr_pc, il->back_end_pc, li, &il->vec);
+            }
+        }
     }
     else {
         /* Outer exit stubs */
@@ -5823,11 +9503,14 @@ aj_compile_loop_pass(
         a_emit_loop_epilogue_ret(a);
 
         a_bind_special(a, LBL_DEOPT_ROLLBACK);
-        if (jc->loop_kind == AJ_LOOP_RANGE) {
+        if (jc->loop_kind == AJ_LOOP_RANGE ||
+            ((jc->loop_kind == AJ_LOOP_ENUMERATE || jc->loop_kind == AJ_LOOP_ZIP2) &&
+             jc->iter0_sit_kind == AJ_SIT_RANGE))
+        {
             a_sub(a, X_RSTA, X_RSTA, X_RSTP);
             a_add_imm(a, X_RLEN, X_RLEN, 1);
         }
-        else if (jc->loop_kind == AJ_LOOP_LIST || jc->loop_kind == AJ_LOOP_TUPLE) {
+        else if (jc->loop_kind != AJ_LOOP_WHILE) {
             a_sub_imm(a, X_RSTA, X_RSTA, 1);
             a_add_imm(a, X_RLEN, X_RLEN, 1);
         }
@@ -5900,22 +9583,91 @@ aj_compile_loop(PyThreadState *tstate, PyCodeObject *code, _PyInterpreterFrame *
     AJLoopKind lkind = AJ_LOOP_WHILE;
     int exhausted_pc = end_pc;
     uint8_t iter_elem_type = AJ_T_UNDEF;
+    uint8_t iter1_elem_type = AJ_T_UNDEF;
+    uint8_t iter0_sit_kind = AJ_SIT_NONE;
+    uint8_t iter1_sit_kind = AJ_SIT_NONE;
+    uint8_t iter0_buf_fmt = AJ_BUF_NONE;
+    uint8_t iter1_buf_fmt = AJ_BUF_NONE;
+    PyTypeObject *iter_tp[2] = { NULL, NULL };
+    uint32_t iter_tp_ver[2] = { 0, 0 };
+    PyTypeObject *iter_ao_tp[2] = { NULL, NULL };
+    uint32_t iter_ao_tp_ver[2] = { 0, 0 };
     PyObject *live_outer_iter = NULL;
 
     if (hop == FOR_ITER_RANGE || hop == FOR_ITER) {
         PyObject *it = stack_pointer[-1];
-        if (hop == FOR_ITER_RANGE || (it != NULL && Py_TYPE(it) == &PyRangeIter_Type)) {
-            if (start_pc > 0 && base[start_pc - 1].op.code == EXTENDED_ARG) return NULL;
-            if (it == NULL || Py_TYPE(it) != &PyRangeIter_Type) return NULL;
-            int for_end = start_pc + 2 + (int)target_instr->op.arg;
-            if (for_end + 2 > code_len ||
-                base[for_end].op.code != END_FOR ||
-                base[for_end + 1].op.code != POP_TOP)
-                return NULL;
+        if (start_pc > 0 && base[start_pc - 1].op.code == EXTENDED_ARG) return NULL;
+        if (it == NULL) return NULL;
+        int for_end = start_pc + 2 + (int)target_instr->op.arg;
+        if (for_end + 2 > code_len ||
+            base[for_end].op.code != END_FOR ||
+            base[for_end + 1].op.code != POP_TOP)
+            return NULL;
+
+        if (hop == FOR_ITER_RANGE || Py_TYPE(it) == &PyRangeIter_Type) {
+            if (Py_TYPE(it) != &PyRangeIter_Type) return NULL;
             lkind = AJ_LOOP_RANGE;
             end_pc = for_end;
             exhausted_pc = for_end + 2;
             live_outer_iter = it;
+        }
+        else if (Py_TYPE(it) == &PyEnum_Type &&
+                 PyEnum_Type.tp_basicsize == (Py_ssize_t)sizeof(AJEnumObject))
+        {
+            int p_unp = start_pc + aj_instr_size(hop);
+            if (p_unp >= for_end) return NULL;
+            uint8_t uop = base[p_unp].op.code;
+            if ((uop != UNPACK_SEQUENCE && uop != UNPACK_SEQUENCE_TWO_TUPLE &&
+                 uop != UNPACK_SEQUENCE_TUPLE) || base[p_unp].op.arg != 2)
+                return NULL;
+            AJEnumObject *en = (AJEnumObject *)it;
+            if (en->en_longindex != NULL || en->en_index >= PY_SSIZE_T_MAX) return NULL;
+            if (!aj_probe_seq_iter(tstate, en->en_sit, 1,
+                                   &iter0_sit_kind, &iter0_buf_fmt, &iter_elem_type,
+                                   &iter_tp[0], &iter_tp_ver[0], &iter_ao_tp[0], &iter_ao_tp_ver[0]))
+                return NULL;
+            lkind = AJ_LOOP_ENUMERATE;
+            end_pc = for_end;
+            exhausted_pc = for_end + 2;
+        }
+        else if (Py_TYPE(it) == &PyZip_Type &&
+                 PyZip_Type.tp_basicsize == (Py_ssize_t)sizeof(AJZipObject))
+        {
+            int p_unp = start_pc + aj_instr_size(hop);
+            if (p_unp >= for_end) return NULL;
+            uint8_t uop = base[p_unp].op.code;
+            if ((uop != UNPACK_SEQUENCE && uop != UNPACK_SEQUENCE_TWO_TUPLE &&
+                 uop != UNPACK_SEQUENCE_TUPLE) || base[p_unp].op.arg != 2)
+                return NULL;
+            AJZipObject *zp = (AJZipObject *)it;
+            if (zp->strict != 0 || zp->tuplesize != 2 ||
+                zp->ittuple == NULL || !PyTuple_CheckExact(zp->ittuple) ||
+                PyTuple_GET_SIZE(zp->ittuple) != 2)
+                return NULL;
+            PyObject *it0 = PyTuple_GET_ITEM(zp->ittuple, 0);
+            PyObject *it1 = PyTuple_GET_ITEM(zp->ittuple, 1);
+            if (it0 == it1) return NULL;
+            if (!aj_probe_seq_iter(tstate, it0, 1,
+                                   &iter0_sit_kind, &iter0_buf_fmt, &iter_elem_type,
+                                   &iter_tp[0], &iter_tp_ver[0], &iter_ao_tp[0], &iter_ao_tp_ver[0]))
+                return NULL;
+            if (!aj_probe_seq_iter(tstate, it1, 1,
+                                   &iter1_sit_kind, &iter1_buf_fmt, &iter1_elem_type,
+                                   &iter_tp[1], &iter_tp_ver[1], &iter_ao_tp[1], &iter_ao_tp_ver[1]))
+                return NULL;
+            lkind = AJ_LOOP_ZIP2;
+            end_pc = for_end;
+            exhausted_pc = for_end + 2;
+        }
+        else if (aj_probe_seq_iter(tstate, it, 0,
+                                   &iter0_sit_kind, &iter0_buf_fmt, &iter_elem_type,
+                                   &iter_tp[0], &iter_tp_ver[0], &iter_ao_tp[0], &iter_ao_tp_ver[0]) &&
+                 (iter0_sit_kind == AJ_SIT_BYTES || iter0_sit_kind == AJ_SIT_BYTEARRAY ||
+                  iter0_sit_kind == AJ_SIT_ARRAY))
+        {
+            lkind = AJ_LOOP_SEQBUF;
+            end_pc = for_end;
+            exhausted_pc = for_end + 2;
         }
         else {
             return NULL;
@@ -5988,6 +9740,17 @@ aj_compile_loop(PyThreadState *tstate, PyCodeObject *code, _PyInterpreterFrame *
     jc->is_loop = 1;
     jc->loop_kind = (uint8_t)lkind;
     jc->iter_elem_type = iter_elem_type;
+    jc->iter1_elem_type = iter1_elem_type;
+    jc->iter0_sit_kind = iter0_sit_kind;
+    jc->iter1_sit_kind = iter1_sit_kind;
+    jc->iter0_buf_fmt = iter0_buf_fmt;
+    jc->iter1_buf_fmt = iter1_buf_fmt;
+    for (int k = 0; k < 2; k++) {
+        jc->iter_tp[k] = iter_tp[k];
+        jc->iter_tp_ver[k] = iter_tp_ver[k];
+        jc->iter_ao_tp[k] = iter_ao_tp[k];
+        jc->iter_ao_tp_ver[k] = iter_ao_tp_ver[k];
+    }
     jc->nlocals = (uint8_t)code->co_nlocals;
     jc->code = code;
     jc->co_version = code->co_version;
@@ -6060,6 +9823,15 @@ aj_compile_loop(PyThreadState *tstate, PyCodeObject *code, _PyInterpreterFrame *
 
     aj_allocate_pins(jc);
 
+    if (jc->unroll_kind == 0 && jc->outer_vec.kind == AJ_VEC_NONE &&
+        jc->n_inner_loops == 0 &&
+        (jc->loop_kind == AJ_LOOP_RANGE || jc->loop_kind == AJ_LOOP_WHILE))
+    {
+        aj_detect_pure_alu_unroll(jc, code, start_pc, end_pc,
+                                  jc->loop_kind == AJ_LOOP_RANGE, jc->outer_iv_local,
+                                  1, 0, 0, &jc->outer_pure_alu);
+    }
+
     /* Pass 1: emit ARM64 */
     Arm64Asm *a = (Arm64Asm *)PyMem_RawMalloc(sizeof(Arm64Asm));
     if (a == NULL) {
@@ -6106,6 +9878,7 @@ aj_compile_loop(PyThreadState *tstate, PyCodeObject *code, _PyInterpreterFrame *
 static int
 aj_compile_func_pass(
     AngeloJitCode *jc,
+    PyThreadState *tstate,
     PyCodeObject *code,
     _PyInterpreterFrame *frame,
     Arm64Asm *a, /* NULL on pass 0 */
@@ -6142,7 +9915,7 @@ aj_compile_func_pass(
             else n_int_pins++;
         }
     }
-    /* Inner stack frame size: x29/x30 (16) + x20/x24..x28 (up to 48) + d8..d15 (up to 64) */
+    /* Inner stack frame size (only used when jc->is_recursive) */
     int inner_fsize = 16;
     if (jc->is_recursive || n_int_pins > 0) {
         int gpr_pairs = (1 + n_int_pins + 1) / 2; /* x20 + pinned ints */
@@ -6168,61 +9941,61 @@ aj_compile_func_pass(
         a_stp_d_off(a, 14, 15, 144);
 
         a_mov(a, X_CTX, 0);
-        a_ldr(a, X_TICK, X_CTX, offsetof(AngeloJitCtx, rec_depth));
-        a_mov_imm64(a, X_RSTA, AJ_BREAKER_PERIOD); /* x21 = live breaker_tick */
+        if (jc->is_recursive) {
+            a_ldr(a, X_TICK, X_CTX, offsetof(AngeloJitCtx, rec_depth));
+            a_mov_imm64(a, X_RSTA, AJ_BREAKER_PERIOD); /* x21 = live breaker_tick */
 
-        /* Load positional args into x0..x5 / d0..d5 */
-        int ix = 0, fx = 0;
-        for (int i = 0; i < jc->arg_count; i++) {
-            if (jc->local_types[i] == AJ_T_FLOAT) {
-                a_ldr_d(a, fx++, X_CTX, offsetof(AngeloJitCtx, locals_f64) + (size_t)i * 8U);
-            }
-            else {
-                a_ldr(a, ix++, X_CTX, offsetof(AngeloJitCtx, locals_i64) + (size_t)i * 8U);
-            }
-        }
-        a_bl(a, LBL_FUNC_INNER);
-        /* Inner returns result in x0/d0, status in x1 (0=OK, 1=DEOPT) */
-        int sk_deopt = a_skip_begin(a);
-        if (jc->ret_type == AJ_T_FLOAT) {
-            a_str_d(a, 0, X_CTX, offsetof(AngeloJitCtx, ret_f64));
-        }
-        else {
-            a_str(a, 0, X_CTX, offsetof(AngeloJitCtx, ret_i64));
-        }
-        a_skip_end_cbnz(a, sk_deopt, 1);
-        a_mov(a, 0, 1); /* return status */
-        a_emit_loop_epilogue_ret(a);
-
-        /* Inner native function */
-        a_bind_special(a, LBL_FUNC_INNER);
-        a_stp_pre(a, X_FP, X_LR, -inner_fsize);
-        a_add_imm(a, X_FP, X_SP, 0);
-        int off = 16;
-        if (jc->is_recursive || n_int_pins > 0) {
-            int gprs[6] = { X_TICK, 24, 25, 26, 27, 28 };
-            int ng = 1 + n_int_pins;
-            for (int k = 0; k < ng; k += 2) {
-                int r1 = gprs[k];
-                int r2 = (k + 1 < ng) ? gprs[k + 1] : X_XZR;
-                a_stp_off(a, r1, r2, off);
-                off += 16;
-            }
-        }
-        if (n_flt_pins > 0) {
-            for (int k = 0; k < n_flt_pins; k += 2) {
-                int d1 = D_PIN0 + k;
-                if (k + 1 < n_flt_pins) {
-                    a_stp_d_off(a, d1, D_PIN0 + k + 1, off);
+            /* Load positional args into x0..x5 / d0..d5 */
+            int ix = 0, fx = 0;
+            for (int i = 0; i < jc->arg_count; i++) {
+                if (jc->local_types[i] == AJ_T_FLOAT) {
+                    a_ldr_d(a, fx++, X_CTX, offsetof(AngeloJitCtx, locals_f64) + (size_t)i * 8U);
                 }
                 else {
-                    a_str_d(a, d1, X_SP, (size_t)off);
+                    a_ldr(a, ix++, X_CTX, offsetof(AngeloJitCtx, locals_i64) + (size_t)i * 8U);
                 }
-                off += 16;
             }
-        }
+            a_bl(a, LBL_FUNC_INNER);
+            /* Inner returns result in x0/d0, status in x1 (0=OK, 1=DEOPT) */
+            int sk_deopt = a_skip_begin(a);
+            if (jc->ret_type == AJ_T_FLOAT) {
+                a_str_d(a, 0, X_CTX, offsetof(AngeloJitCtx, ret_f64));
+            }
+            else if (jc->ret_type != AJ_T_NONE) {
+                a_str(a, 0, X_CTX, offsetof(AngeloJitCtx, ret_i64));
+            }
+            a_skip_end_cbnz(a, sk_deopt, 1);
+            a_mov(a, 0, 1); /* return status */
+            a_emit_loop_epilogue_ret(a);
 
-        if (jc->is_recursive) {
+            /* Inner native recursive function */
+            a_bind_special(a, LBL_FUNC_INNER);
+            a_stp_pre(a, X_FP, X_LR, -inner_fsize);
+            a_add_imm(a, X_FP, X_SP, 0);
+            int off = 16;
+            if (jc->is_recursive || n_int_pins > 0) {
+                int gprs[6] = { X_TICK, 24, 25, 26, 27, 28 };
+                int ng = 1 + n_int_pins;
+                for (int k = 0; k < ng; k += 2) {
+                    int r1 = gprs[k];
+                    int r2 = (k + 1 < ng) ? gprs[k + 1] : X_XZR;
+                    a_stp_off(a, r1, r2, off);
+                    off += 16;
+                }
+            }
+            if (n_flt_pins > 0) {
+                for (int k = 0; k < n_flt_pins; k += 2) {
+                    int d1 = D_PIN0 + k;
+                    if (k + 1 < n_flt_pins) {
+                        a_stp_d_off(a, d1, D_PIN0 + k + 1, off);
+                    }
+                    else {
+                        a_str_d(a, d1, X_SP, (size_t)off);
+                    }
+                    off += 16;
+                }
+            }
+
             /* Recursion limit check */
             a_subs_imm(a, X_TICK, X_TICK, 1);
             a_bcond(a, CC_LE, LBL_FUNC_DEOPT);
@@ -6236,22 +10009,56 @@ aj_compile_func_pass(
             a_cmp(a, X_TMP0, X_TMP1);
             a_bcond(a, CC_NE, LBL_FUNC_DEOPT);
             a_skip_end_bcond(a, sk_fbrk, CC_NE);
-        }
 
-        /* Move incoming args x0..x5 / d0..d5 into their local slots/pins */
-        ix = 0; fx = 0;
-        for (int i = 0; i < jc->arg_count; i++) {
-            if (jc->local_types[i] == AJ_T_FLOAT) {
-                a_store_local(a, jc, i, fx++);
+            /* Move incoming args x0..x5 / d0..d5 into their local slots/pins */
+            ix = 0; fx = 0;
+            for (int i = 0; i < jc->arg_count; i++) {
+                if (jc->local_types[i] == AJ_T_FLOAT) {
+                    a_store_local(a, jc, i, fx++);
+                }
+                else {
+                    a_store_local(a, jc, i, ix++);
+                }
             }
-            else {
-                a_store_local(a, jc, i, ix++);
+        }
+        else {
+            /* Non-recursive direct-body fast path: zero BL, zero inner frame!
+             * X_TICK = breaker_tick; X_RSTA/X_RSTP/X_RLEN = depth-1 FOR_ITER_RANGE! */
+            a_mov_imm64(a, X_TICK, AJ_BREAKER_PERIOD);
+            for (int i = 0; i < jc->arg_count; i++) {
+                if (jc->local_reg[i] >= 0) {
+                    if (jc->local_types[i] == AJ_T_FLOAT) {
+                        a_ldr_d(a, jc->local_reg[i], X_CTX, offsetof(AngeloJitCtx, locals_f64) + (size_t)i * 8U);
+                    }
+                    else {
+                        a_ldr(a, jc->local_reg[i], X_CTX, offsetof(AngeloJitCtx, locals_i64) + (size_t)i * 8U);
+                    }
+                }
             }
         }
     }
 
+    int while_scalar_pos[AJ_MAX_INNER_LOOPS];
+    for (int li = 0; li < AJ_MAX_INNER_LOOPS; li++) while_scalar_pos[li] = -1;
+
     int deopt_lbl = LBL_FUNC_DEOPT;
     int reachable = 1;
+    uint8_t is_tgt[AJ_MAX_BC_LEN + 1];
+    memset(is_tgt, 0, (size_t)(code_len + 1));
+    for (int spc = 0; spc < code_len; ) {
+        uint8_t sop = bc[spc].op.code;
+        int ssz = aj_instr_size(sop);
+        if (sop == EXTENDED_ARG) return 0;
+        int t = -1;
+        if (sop == POP_JUMP_IF_FALSE || sop == POP_JUMP_IF_TRUE || sop == JUMP_FORWARD)
+            t = spc + ssz + (int)bc[spc].op.arg;
+        else if (sop == JUMP_BACKWARD || sop == JUMP_BACKWARD_NO_INTERRUPT)
+            t = spc + ssz - (int)bc[spc].op.arg;
+        else if (sop == FOR_ITER || sop == FOR_ITER_RANGE)
+            t = spc + 2 + (int)bc[spc].op.arg + 2;
+        if (t >= 0 && t <= code_len) is_tgt[t] = 1;
+        spc += ssz;
+    }
     int pc = 0;
     while (pc < code_len) {
         if (seen_sp[pc] >= 0) {
@@ -6285,6 +10092,16 @@ aj_compile_func_pass(
         pc_def[pc] = def_locals;
         if (a != NULL) {
             a->bc_label[pc] = a->len;
+            if (!jc->is_recursive) {
+                for (int li = 0; li < jc->n_inner_loops; li++) {
+                    const AJInnerLoop *il = &jc->inner_loops[li];
+                    if (il->hdr_pc == pc && !il->is_for_range && il->pure_alu.valid) {
+                        a_emit_pure_alu_unroll4(a, jc, code, &il->pure_alu, -1, LBL_FUNC_DEOPT, 1);
+                        while_scalar_pos[li] = a->len;
+                        break;
+                    }
+                }
+            }
         }
 
         uint8_t op = bc[pc].op.code;
@@ -6309,7 +10126,6 @@ aj_compile_func_pass(
         case RESUME_CHECK:
         case PUSH_NULL:
             if (op == PUSH_NULL) {
-                /* Only valid immediately before self-call (handled via LOAD_DEREF + PUSH_NULL) */
                 if (sp >= AJ_MAX_STACK) return 0;
                 memset(&stk[sp], 0, sizeof(AJStackVal));
                 stk[sp].type = AJ_T_NONE;
@@ -6317,6 +10133,46 @@ aj_compile_func_pass(
                 sp++;
             }
             break;
+
+        case END_FOR:
+        case POP_TOP:
+            if (sp < 1) return 0;
+            sp--;
+            break;
+
+        case COPY: {
+            if (arg == 0 || (int)arg > sp || sp >= AJ_MAX_STACK) return 0;
+            AJStackVal src = stk[sp - (int)arg];
+            int sr = sreg[sp - (int)arg];
+            stk[sp] = src;
+            if (src.type == AJ_T_FLOAT) {
+                if (next_d > 7) return 0;
+                sreg[sp] = next_d;
+                if (a != NULL) a_fmov(a, next_d, sr);
+            }
+            else if (src.type == AJ_T_INT || src.type == AJ_T_BOOL) {
+                if (next_x > 7) return 0;
+                sreg[sp] = next_x;
+                if (a != NULL) a_mov(a, next_x, sr);
+            }
+            else {
+                sreg[sp] = -1;
+            }
+            sp++;
+            break;
+        }
+
+        case SWAP: {
+            if (arg < 2 || (int)arg > sp) return 0;
+            int idx = sp - (int)arg;
+            AJStackVal tmpv = stk[sp - 1];
+            int tmpr = sreg[sp - 1];
+            stk[sp - 1] = stk[idx];
+            sreg[sp - 1] = sreg[idx];
+            stk[idx] = tmpv;
+            sreg[idx] = tmpr;
+            break;
+        }
 
         case LOAD_FAST:
         case LOAD_FAST_CHECK: {
@@ -6453,6 +10309,40 @@ aj_compile_func_pass(
             break;
         }
 
+        case UNARY_INVERT: {
+            if (sp < 1) return 0;
+            AJStackVal *v = &stk[sp - 1];
+            v->is_const_i64 = 0;
+            if (v->type != AJ_T_INT && v->type != AJ_T_BOOL) return 0;
+            v->type = AJ_T_INT;
+            if (a != NULL) a_mvn(a, sreg[sp - 1], sreg[sp - 1]);
+            break;
+        }
+
+        case UNARY_NOT: {
+            if (sp < 1) return 0;
+            AJStackVal v = stk[sp - 1];
+            stk[sp - 1].is_const_i64 = 0;
+            if (v.type == AJ_T_INT || v.type == AJ_T_BOOL) {
+                if (a != NULL) {
+                    a_cmp_imm(a, sreg[sp - 1], 0);
+                    a_cset(a, sreg[sp - 1], CC_EQ);
+                }
+                stk[sp - 1].type = AJ_T_BOOL;
+            }
+            else if (v.type == AJ_T_FLOAT) {
+                if (next_x > 7) return 0;
+                if (a != NULL) {
+                    a_fcmp0(a, sreg[sp - 1]);
+                    a_cset(a, next_x, CC_EQ);
+                }
+                sreg[sp - 1] = next_x;
+                stk[sp - 1].type = AJ_T_BOOL;
+            }
+            else return 0;
+            break;
+        }
+
         case TO_BOOL:
         case TO_BOOL_INT:
         case TO_BOOL_BOOL: {
@@ -6499,6 +10389,8 @@ aj_compile_func_pass(
             else if (aj_unbox_i64(c, &iv)) {
                 if (next_x > 7) return 0;
                 stk[sp].type = AJ_T_INT;
+                stk[sp].is_const_i64 = 1;
+                stk[sp].const_i64 = iv;
                 sreg[sp] = next_x;
                 if (a != NULL) a_mov_imm64(a, next_x, iv);
             }
@@ -6516,35 +10408,123 @@ aj_compile_func_pass(
         }
 
         case LOAD_GLOBAL:
-        case LOAD_GLOBAL_MODULE: {
-            if ((arg & 1) == 0 || sp + 2 > AJ_MAX_STACK) return 0; /* need +NULL for call */
+        case LOAD_GLOBAL_MODULE:
+        case LOAD_GLOBAL_BUILTIN: {
+            int push_null = (arg & 1);
+            if (sp + 1 + push_null > AJ_MAX_STACK) return 0;
             PyObject *gname = PyTuple_GET_ITEM(code->co_names, arg >> 1);
             if (gname == NULL || !PyUnicode_CheckExact(gname)) return 0;
-            PyDictObject *gdict = (PyDictObject *)frame->f_globals;
-            if (gdict == NULL || !PyDict_CheckExact(gdict) ||
-                gdict->ma_values != NULL || !DK_IS_UNICODE(gdict->ma_keys))
+
+            /* 1. Check direct self-recursion first */
+            if (push_null) {
+                PyDictObject *gdict = (PyDictObject *)frame->f_globals;
+                if (gdict != NULL && PyDict_CheckExact(gdict) &&
+                    gdict->ma_values == NULL && DK_IS_UNICODE(gdict->ma_keys))
+                {
+                    Py_ssize_t idx = _PyDictKeys_StringLookup(gdict->ma_keys, gname);
+                    if (idx >= 0 && idx <= UINT16_MAX && idx < gdict->ma_keys->dk_nentries) {
+                        PyDictUnicodeEntry *ep = &DK_UNICODE_ENTRIES(gdict->ma_keys)[idx];
+                        if (ep->me_value == frame->f_funcobj) {
+                            if (jc->self_ref_kind != 0 &&
+                                (jc->self_ref_kind != 1 || jc->self_ref_name != gname))
+                                return 0;
+                            jc->is_recursive = 1;
+                            jc->self_ref_kind = 1;
+                            jc->self_ref_name = gname;
+                            jc->self_ref_mod_idx = (uint16_t)idx;
+                            memset(&stk[sp], 0, sizeof(AJStackVal));
+                            stk[sp].type = AJ_T_SELF_FN;
+                            sreg[sp] = -1;
+                            sp++;
+                            memset(&stk[sp], 0, sizeof(AJStackVal));
+                            stk[sp].type = AJ_T_NONE;
+                            sreg[sp] = -1;
+                            sp++;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            /* 2. Builtin / module / numeric global (range, abs, min, max, float, int, math, consts) */
+            int gi = aj_get_or_add_global(jc, tstate, frame, gname);
+            if (gi < 0) return 0;
+            const AJGlobalSpec *gs = &jc->globals[gi];
+            uint8_t vt = gs->val_type;
+            if (vt != AJ_T_INT && vt != AJ_T_FLOAT && vt != AJ_T_BOOL &&
+                vt != AJ_T_MODULE && vt != AJ_T_INTRINSIC)
                 return 0;
-            Py_ssize_t idx = _PyDictKeys_StringLookup(gdict->ma_keys, gname);
-            if (idx < 0 || idx > UINT16_MAX || idx >= gdict->ma_keys->dk_nentries)
-                return 0;
-            PyDictUnicodeEntry *ep = &DK_UNICODE_ENTRIES(gdict->ma_keys)[idx];
-            if (ep->me_value != frame->f_funcobj)
-                return 0; /* must be direct self-recursion */
-            if (jc->self_ref_kind != 0 &&
-                (jc->self_ref_kind != 1 || jc->self_ref_name != gname))
-                return 0;
-            jc->is_recursive = 1;
-            jc->self_ref_kind = 1;
-            jc->self_ref_name = gname;
-            jc->self_ref_mod_idx = (uint16_t)idx;
+            if (vt == AJ_T_INTRINSIC && gs->intrinsic_id == AJ_INT_LEN) return 0;
+
             memset(&stk[sp], 0, sizeof(AJStackVal));
-            stk[sp].type = AJ_T_SELF_FN;
-            sreg[sp] = -1;
+            stk[sp].type = vt;
+            stk[sp].src_kind = AJ_SRC_GLOBAL;
+            stk[sp].src_idx = (uint8_t)gi;
+            stk[sp].intrinsic_id = gs->intrinsic_id;
+            if (vt == AJ_T_FLOAT) {
+                if (next_d > 7) return 0;
+                sreg[sp] = next_d;
+                if (a != NULL) a_ldr_d(a, next_d, X_CTX, offsetof(AngeloJitCtx, globals_f64) + (size_t)gi * 8U);
+            }
+            else if (vt == AJ_T_INT || vt == AJ_T_BOOL) {
+                if (next_x > 7) return 0;
+                sreg[sp] = next_x;
+                if (a != NULL) a_ldr(a, next_x, X_CTX, offsetof(AngeloJitCtx, globals_i64) + (size_t)gi * 8U);
+            }
+            else {
+                sreg[sp] = -1;
+            }
             sp++;
+            if (push_null) {
+                memset(&stk[sp], 0, sizeof(AJStackVal));
+                stk[sp].type = AJ_T_NONE;
+                sreg[sp] = -1;
+                sp++;
+            }
+            break;
+        }
+
+        case LOAD_ATTR:
+        case LOAD_ATTR_MODULE: {
+            int push_self = (arg & 1);
+            if (sp < 1 || sp + push_self > AJ_MAX_STACK) return 0;
+            if (stk[sp - 1].type != AJ_T_MODULE) return 0;
+            PyObject *aname = PyTuple_GET_ITEM(code->co_names, arg >> 1);
+            if (aname == NULL || !PyUnicode_CheckExact(aname)) return 0;
+            int gi = aj_get_or_add_mod_attr(jc, tstate, frame,
+                                            stk[sp - 1].src_kind, stk[sp - 1].src_idx, aname);
+            if (gi < 0) return 0;
+            const AJGlobalSpec *gs = &jc->globals[gi];
+            uint8_t vt = gs->val_type;
+            if (vt != AJ_T_INT && vt != AJ_T_FLOAT && vt != AJ_T_BOOL && vt != AJ_T_INTRINSIC)
+                return 0;
+            if (vt == AJ_T_INTRINSIC && gs->intrinsic_id == AJ_INT_LEN) return 0;
+            sp--;
             memset(&stk[sp], 0, sizeof(AJStackVal));
-            stk[sp].type = AJ_T_NONE;
-            sreg[sp] = -1;
+            stk[sp].type = vt;
+            stk[sp].src_kind = AJ_SRC_GLOBAL;
+            stk[sp].src_idx = (uint8_t)gi;
+            stk[sp].intrinsic_id = gs->intrinsic_id;
+            if (vt == AJ_T_FLOAT) {
+                if (next_d > 7) return 0;
+                sreg[sp] = next_d;
+                if (a != NULL) a_ldr_d(a, next_d, X_CTX, offsetof(AngeloJitCtx, globals_f64) + (size_t)gi * 8U);
+            }
+            else if (vt == AJ_T_INT || vt == AJ_T_BOOL) {
+                if (next_x > 7) return 0;
+                sreg[sp] = next_x;
+                if (a != NULL) a_ldr(a, next_x, X_CTX, offsetof(AngeloJitCtx, globals_i64) + (size_t)gi * 8U);
+            }
+            else {
+                sreg[sp] = -1;
+            }
             sp++;
+            if (push_self) {
+                memset(&stk[sp], 0, sizeof(AJStackVal));
+                stk[sp].type = AJ_T_NONE;
+                sreg[sp] = -1;
+                sp++;
+            }
             break;
         }
 
@@ -6567,10 +10547,84 @@ aj_compile_func_pass(
         }
 
         case CALL_PY_EXACT_ARGS:
+        case CALL_BUILTIN_O:
+        case CALL_BUILTIN_FAST:
+        case CALL_BUILTIN_FAST_WITH_KEYWORDS:
+        case CALL_BUILTIN_CLASS:
         case CALL: {
             int nargs = (int)arg;
-            if (nargs != jc->arg_count || sp < nargs + 2) return 0;
+            if (sp < nargs + 2) return 0;
             int fpos = sp - nargs - 2;
+
+            if (stk[fpos].type == AJ_T_INTRINSIC) {
+                if (stk[fpos + 1].type != AJ_T_NONE) return 0;
+                uint8_t iid = stk[fpos].intrinsic_id;
+                if (iid == AJ_INT_RANGE) {
+                    if (jc->is_recursive || nargs < 1 || nargs > 3) return 0;
+                    for (int i = 0; i < nargs; i++) {
+                        uint8_t at = stk[fpos + 2 + i].type;
+                        if (at != AJ_T_INT && at != AJ_T_BOOL) return 0;
+                    }
+                    int pc1 = pc + sz;
+                    if (pc1 >= code_len || bc[pc1].op.code != GET_ITER) return 0;
+                    int pc2 = pc1 + aj_instr_size(GET_ITER);
+                    while (pc2 < code_len && bc[pc2].op.code == GET_ITER) {
+                        pc2 += aj_instr_size(GET_ITER);
+                    }
+                    if (pc2 >= code_len || (bc[pc2].op.code != FOR_ITER && bc[pc2].op.code != FOR_ITER_RANGE))
+                        return 0;
+                    int tgt_lid = -1;
+                    for (int li = 0; li < jc->n_inner_loops; li++) {
+                        if (jc->inner_loops[li].hdr_pc == pc2 && jc->inner_loops[li].is_for_range) {
+                            tgt_lid = li;
+                            break;
+                        }
+                    }
+                    if (tgt_lid < 0) return 0;
+                    if (fpos + 1 != (int)jc->inner_loops[tgt_lid].n_enclosing_fors) return 0;
+                    for (int k = 0; k < fpos; k++) {
+                        if (stk[k].type != AJ_T_VRANGE_IT ||
+                            stk[k].inner_lid >= jc->n_inner_loops ||
+                            jc->inner_loops[stk[k].inner_lid].depth != jc->inner_loops[tgt_lid].enclosing_for_depths[k])
+                            return 0;
+                    }
+                    if (a == NULL && nargs <= 2) {
+                        jc->inner_loops[tgt_lid].is_unit_step = 1;
+                    }
+                    if (a != NULL) {
+                        int d = jc->inner_loops[tgt_lid].depth;
+                        a_emit_vrange_setup(a, d, (d == 1) ? 1 : 0, nargs,
+                                            &sreg[fpos + 2], deopt_lbl);
+                    }
+                    sp = fpos;
+                    memset(&stk[sp], 0, sizeof(AJStackVal));
+                    stk[sp].type = AJ_T_VRANGE;
+                    stk[sp].inner_lid = (uint8_t)tgt_lid;
+                    sreg[sp] = -1;
+                    sp++;
+                    break;
+                }
+
+                int rx = 0, rd = 0;
+                for (int k = 0; k < fpos; k++) {
+                    if (stk[k].type == AJ_T_FLOAT && sreg[k] >= rd) rd = sreg[k] + 1;
+                    else if ((stk[k].type == AJ_T_INT || stk[k].type == AJ_T_BOOL) && sreg[k] >= rx) rx = sreg[k] + 1;
+                }
+                AJStackVal retv;
+                int rreg = -1, intr_faulted = 0;
+                if (!aj_handle_intrinsic_call(a, iid, nargs, &stk[fpos + 2], &sreg[fpos + 2],
+                                              rx, rd, deopt_lbl, &retv, &rreg, &intr_faulted))
+                {
+                    return 0;
+                }
+                sp = fpos;
+                stk[sp] = retv;
+                sreg[sp] = rreg;
+                sp++;
+                break;
+            }
+
+            if (nargs != jc->arg_count) return 0;
             if (stk[fpos].type != AJ_T_SELF_FN || stk[fpos + 1].type != AJ_T_NONE) return 0;
             /* Check arg types strictly match parameter types (never mix bool and int) */
             for (int i = 0; i < nargs; i++) {
@@ -6727,7 +10781,9 @@ aj_compile_func_pass(
             {
                 if (base_op == NB_POWER || base_op == NB_MATRIX_MULTIPLY) return 0;
                 if (a != NULL) {
-                    if (!a_emit_int_binop(a, base_op, lr, lr, rr, deopt_lbl)) return 0;
+                    if (!a_emit_int_binop_ex(a, base_op, lr, lr, rr,
+                                             rhs.is_const_i64, rhs.const_i64, deopt_lbl))
+                        return 0;
                 }
                 memset(&stk[sp], 0, sizeof(AJStackVal));
                 stk[sp].type = (lhs.type == AJ_T_BOOL && rhs.type == AJ_T_BOOL &&
@@ -6765,6 +10821,44 @@ aj_compile_func_pass(
             }
             int cc = aj_cmp_to_arm_cc(cmp_op, is_flt);
             if (cc < 0) return 0;
+
+            int next_pc = pc + sz;
+            int fused_j = (next_pc < code_len && !is_tgt[next_pc] &&
+                           (bc[next_pc].op.code == POP_JUMP_IF_FALSE ||
+                            bc[next_pc].op.code == POP_JUMP_IF_TRUE));
+            if (fused_j) {
+                uint8_t jop = bc[next_pc].op.code;
+                int jsz = aj_instr_size(jop);
+                int target_pc = next_pc + jsz + (int)bc[next_pc].op.arg;
+                if (target_pc < 0 || target_pc >= code_len) return 0;
+                if (!aj_merge_edge(seen_sp, merge_stk, merge_sreg, merge_def,
+                                   target_pc, sp, stk, sreg, def_locals))
+                {
+                    return 0;
+                }
+                if (a != NULL) {
+                    if (is_flt) {
+                        int dl = (lhs.type == AJ_T_FLOAT) ? lr : D_TMP0;
+                        int dr = (rhs.type == AJ_T_FLOAT) ? rr : D_TMP1;
+                        if (lhs.type == AJ_T_INT) a_emit_scvtf_exact(a, dl, lr, deopt_lbl);
+                        else if (lhs.type == AJ_T_BOOL) a_scvtf(a, dl, lr);
+                        if (rhs.type == AJ_T_INT) a_emit_scvtf_exact(a, dr, rr, deopt_lbl);
+                        else if (rhs.type == AJ_T_BOOL) a_scvtf(a, dr, rr);
+                        a_fcmp(a, dl, dr);
+                    }
+                    else if (rhs.is_const_i64 && rhs.const_i64 >= 0 && rhs.const_i64 < 4096) {
+                        a_cmp_imm(a, lr, (uint32_t)rhs.const_i64);
+                    }
+                    else {
+                        a_cmp(a, lr, rr);
+                    }
+                    int bcc = (jop == POP_JUMP_IF_TRUE) ? cc : (cc ^ 1);
+                    a_bcond(a, bcc, target_pc);
+                }
+                sz += jsz;
+                break;
+            }
+
             int dst_x = (!is_flt) ? lr : next_x;
             if (dst_x > 7) return 0;
             if (a != NULL) {
@@ -6776,6 +10870,9 @@ aj_compile_func_pass(
                     if (rhs.type == AJ_T_INT) a_emit_scvtf_exact(a, dr, rr, deopt_lbl);
                     else if (rhs.type == AJ_T_BOOL) a_scvtf(a, dr, rr);
                     a_fcmp(a, dl, dr);
+                }
+                else if (rhs.is_const_i64 && rhs.const_i64 >= 0 && rhs.const_i64 < 4096) {
+                    a_cmp_imm(a, lr, (uint32_t)rhs.const_i64);
                 }
                 else {
                     a_cmp(a, lr, rr);
@@ -6829,24 +10926,131 @@ aj_compile_func_pass(
             break;
         }
 
-        case JUMP_BACKWARD:
-        case JUMP_BACKWARD_NO_INTERRUPT: {
-            int target_pc = pc + sz - (int)arg;
-            if (target_pc < 0 || target_pc >= pc || sp != 0) return 0;
-            if (pc_sp[target_pc] != 0 || (pc_def[target_pc] & ~def_locals) != 0) return 0;
-            if (seen_sp[target_pc] >= 0 && seen_sp[target_pc] != 0) return 0;
+        case GET_ITER: {
+            if (sp < 1) return 0;
+            if (stk[sp - 1].type == AJ_T_VRANGE_IT) break;
+            if (stk[sp - 1].type != AJ_T_VRANGE) return 0;
+            uint8_t lid = stk[sp - 1].inner_lid;
+            if (a != NULL && !jc->is_recursive && jc->inner_loops[lid].pure_alu.valid) {
+                a_emit_pure_alu_unroll4(a, jc, code, &jc->inner_loops[lid].pure_alu,
+                                        jc->inner_loops[lid].hdr_pc, LBL_FUNC_DEOPT, 1);
+            }
+            stk[sp - 1].type = AJ_T_VRANGE_IT;
+            stk[sp - 1].inner_lid = lid;
+            break;
+        }
+
+        case FOR_ITER:
+        case FOR_ITER_RANGE: {
+            if (jc->is_recursive || sp < 1 || stk[sp - 1].type != AJ_T_VRANGE_IT || sp >= AJ_MAX_STACK)
+                return 0;
+            uint8_t lid = stk[sp - 1].inner_lid;
+            const AJInnerLoop *il = &jc->inner_loops[lid];
+            if (il->hdr_pc != pc || !il->is_for_range) return 0;
+            if (sp != (int)il->n_enclosing_fors) return 0;
+            for (int k = 0; k < sp; k++) {
+                if (stk[k].type != AJ_T_VRANGE_IT ||
+                    stk[k].inner_lid >= jc->n_inner_loops ||
+                    jc->inner_loops[stk[k].inner_lid].depth != il->enclosing_for_depths[k])
+                    return 0;
+            }
+            int ex_pc = il->exhausted_pc;
+            if (ex_pc < 0 || ex_pc >= code_len) return 0;
+            if (!aj_merge_edge(seen_sp, merge_stk, merge_sreg, merge_def,
+                               ex_pc, sp - 1, stk, sreg, def_locals))
+                return 0;
+            if (next_x > 7) return 0;
             if (a != NULL) {
-                /* Periodic eval_breaker check in register x21 (zero mem traffic!) */
-                a_subs_imm(a, X_RSTA, X_RSTA, 1);
-                int sk_lbrk = a_skip_begin(a);
-                a_mov_imm64(a, X_RSTA, AJ_BREAKER_PERIOD);
+                /* Periodic eval_breaker on X_TICK */
+                a_subs_imm(a, X_TICK, X_TICK, 1);
+                int sk_fbrk = a_skip_begin(a);
+                a_mov_imm64(a, X_TICK, AJ_BREAKER_PERIOD);
                 a_ldr(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, eval_breaker_ptr));
                 a_ldr(a, X_TMP0, X_TMP0, 0);
                 a_ldr(a, X_TMP1, X_CTX, offsetof(AngeloJitCtx, expected_instr_ver));
                 a_cmp(a, X_TMP0, X_TMP1);
                 a_bcond(a, CC_NE, LBL_FUNC_DEOPT);
-                a_skip_end_bcond(a, sk_lbrk, CC_NE);
-                a_b(a, target_pc);
+                a_skip_end_bcond(a, sk_fbrk, CC_GT);
+
+                if (il->depth == 1) {
+                    a_cmp_imm(a, X_RLEN, 0);
+                    a_bcond(a, CC_LE, ex_pc);
+                    a_mov(a, next_x, X_RSTA);
+                    if (il->is_unit_step) a_add_imm(a, X_RSTA, X_RSTA, 1);
+                    else a_add(a, X_RSTA, X_RSTA, X_RSTP);
+                    a_sub_imm(a, X_RLEN, X_RLEN, 1);
+                }
+                else {
+                    int d = il->depth;
+                    a_ldr(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, inner_len) + (size_t)d * 8U);
+                    a_cmp_imm(a, X_TMP0, 0);
+                    a_bcond(a, CC_LE, ex_pc);
+                    a_ldr(a, next_x, X_CTX, offsetof(AngeloJitCtx, inner_start) + (size_t)d * 8U);
+                    if (il->is_unit_step) {
+                        a_add_imm(a, X_TMP1, next_x, 1);
+                    }
+                    else {
+                        a_ldr(a, X_TMP1, X_CTX, offsetof(AngeloJitCtx, inner_step) + (size_t)d * 8U);
+                        a_add(a, X_TMP1, next_x, X_TMP1);
+                    }
+                    a_str(a, X_TMP1, X_CTX, offsetof(AngeloJitCtx, inner_start) + (size_t)d * 8U);
+                    a_sub_imm(a, X_TMP0, X_TMP0, 1);
+                    a_str(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, inner_len)   + (size_t)d * 8U);
+                }
+            }
+            memset(&stk[sp], 0, sizeof(AJStackVal));
+            stk[sp].type = AJ_T_INT;
+            stk[sp].iv_loop_id = -1;
+            sreg[sp] = next_x;
+            sp++;
+            break;
+        }
+
+        case JUMP_BACKWARD:
+        case JUMP_BACKWARD_NO_INTERRUPT: {
+            int target_pc = pc + sz - (int)arg;
+            if (target_pc < 0 || target_pc >= pc) return 0;
+            int tgt_lid = -1;
+            for (int li = 0; li < jc->n_inner_loops; li++) {
+                if (jc->inner_loops[li].hdr_pc == target_pc) {
+                    tgt_lid = li;
+                    break;
+                }
+            }
+            int expected_sp = (tgt_lid >= 0) ? (int)jc->inner_loops[tgt_lid].n_enclosing_fors : 0;
+            if (sp != expected_sp) return 0;
+            for (int k = 0; k < sp; k++) {
+                if (stk[k].type != AJ_T_VRANGE_IT ||
+                    stk[k].inner_lid >= jc->n_inner_loops ||
+                    jc->inner_loops[stk[k].inner_lid].depth != jc->inner_loops[tgt_lid].enclosing_for_depths[k])
+                    return 0;
+            }
+            if (pc_sp[target_pc] != sp || (pc_def[target_pc] & ~def_locals) != 0) return 0;
+            if (seen_sp[target_pc] >= 0 && seen_sp[target_pc] != sp) return 0;
+            if (a != NULL) {
+                if (tgt_lid >= 0 && jc->inner_loops[tgt_lid].is_for_range) {
+                    /* FOR_ITER header already performs periodic eval_breaker check */
+                    a_b(a, target_pc);
+                }
+                else {
+                    int tick_reg = jc->is_recursive ? X_RSTA : X_TICK;
+                    a_subs_imm(a, tick_reg, tick_reg, 1);
+                    int sk_lbrk = a_skip_begin(a);
+                    a_mov_imm64(a, tick_reg, AJ_BREAKER_PERIOD);
+                    a_ldr(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, eval_breaker_ptr));
+                    a_ldr(a, X_TMP0, X_TMP0, 0);
+                    a_ldr(a, X_TMP1, X_CTX, offsetof(AngeloJitCtx, expected_instr_ver));
+                    a_cmp(a, X_TMP0, X_TMP1);
+                    a_bcond(a, CC_NE, LBL_FUNC_DEOPT);
+                    a_skip_end_bcond(a, sk_lbrk, CC_GT);
+                    if (tgt_lid >= 0 && while_scalar_pos[tgt_lid] >= 0) {
+                        int rel = while_scalar_pos[tgt_lid] - a->len;
+                        a_emit(a, 0x14000000U | ((uint32_t)rel & 0x03FFFFFFU));
+                    }
+                    else {
+                        a_b(a, target_pc);
+                    }
+                }
             }
             reachable = 0;
             break;
@@ -6859,9 +11063,16 @@ aj_compile_func_pass(
             if (jc->ret_type == AJ_T_UNDEF) jc->ret_type = rv.type;
             else if (jc->ret_type != rv.type) return 0;
             if (a != NULL) {
-                if (rv.type == AJ_T_FLOAT) a_fmov(a, 0, sreg[0]);
-                else a_mov(a, 0, sreg[0]);
-                a_mov_imm64(a, 1, 0); /* status = OK */
+                if (jc->is_recursive) {
+                    if (rv.type == AJ_T_FLOAT) a_fmov(a, 0, sreg[0]);
+                    else a_mov(a, 0, sreg[0]);
+                    a_mov_imm64(a, 1, 0);
+                }
+                else {
+                    if (rv.type == AJ_T_FLOAT) a_str_d(a, sreg[0], X_CTX, offsetof(AngeloJitCtx, ret_f64));
+                    else a_str(a, sreg[0], X_CTX, offsetof(AngeloJitCtx, ret_i64));
+                    a_mov_imm64(a, 0, 0);
+                }
                 a_b(a, LBL_FUNC_RET);
             }
             reachable = 0;
@@ -6875,17 +11086,39 @@ aj_compile_func_pass(
             if (aj_unbox_f64(c, &dv)) {
                 if (jc->ret_type == AJ_T_UNDEF) jc->ret_type = AJ_T_FLOAT;
                 else if (jc->ret_type != AJ_T_FLOAT) return 0;
-                if (a != NULL) { a_mov_f64(a, 0, dv); a_mov_imm64(a, 1, 0); a_b(a, LBL_FUNC_RET); }
+                if (a != NULL) {
+                    if (jc->is_recursive) { a_mov_f64(a, 0, dv); a_mov_imm64(a, 1, 0); }
+                    else { a_mov_f64(a, D_TMP0, dv); a_str_d(a, D_TMP0, X_CTX, offsetof(AngeloJitCtx, ret_f64)); a_mov_imm64(a, 0, 0); }
+                    a_b(a, LBL_FUNC_RET);
+                }
             }
             else if (aj_unbox_i64(c, &iv)) {
                 if (jc->ret_type == AJ_T_UNDEF) jc->ret_type = AJ_T_INT;
                 else if (jc->ret_type != AJ_T_INT) return 0;
-                if (a != NULL) { a_mov_imm64(a, 0, iv); a_mov_imm64(a, 1, 0); a_b(a, LBL_FUNC_RET); }
+                if (a != NULL) {
+                    if (jc->is_recursive) { a_mov_imm64(a, 0, iv); a_mov_imm64(a, 1, 0); }
+                    else { a_mov_imm64(a, X_TMP0, iv); a_str(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, ret_i64)); a_mov_imm64(a, 0, 0); }
+                    a_b(a, LBL_FUNC_RET);
+                }
             }
             else if (PyBool_Check(c)) {
                 if (jc->ret_type == AJ_T_UNDEF) jc->ret_type = AJ_T_BOOL;
                 else if (jc->ret_type != AJ_T_BOOL) return 0;
-                if (a != NULL) { a_mov_imm64(a, 0, (c == Py_True) ? 1 : 0); a_mov_imm64(a, 1, 0); a_b(a, LBL_FUNC_RET); }
+                if (a != NULL) {
+                    int64_t bv = (c == Py_True) ? 1 : 0;
+                    if (jc->is_recursive) { a_mov_imm64(a, 0, bv); a_mov_imm64(a, 1, 0); }
+                    else { a_mov_imm64(a, X_TMP0, bv); a_str(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, ret_i64)); a_mov_imm64(a, 0, 0); }
+                    a_b(a, LBL_FUNC_RET);
+                }
+            }
+            else if (c == Py_None) {
+                if (jc->ret_type == AJ_T_UNDEF) jc->ret_type = AJ_T_NONE;
+                else if (jc->ret_type != AJ_T_NONE) return 0;
+                if (a != NULL) {
+                    if (jc->is_recursive) { a_mov_imm64(a, 1, 0); }
+                    else { a_mov_imm64(a, 0, 0); }
+                    a_b(a, LBL_FUNC_RET);
+                }
             }
             else {
                 return 0;
@@ -6904,46 +11137,55 @@ aj_compile_func_pass(
     if (jc->ret_type == AJ_T_UNDEF) return 0;
 
     if (a != NULL) {
-        int total_frame = inner_fsize + max_spill_bytes;
-        if (total_frame < 16) total_frame = 16;
-        jc->native_frame_bytes = (uint16_t)total_frame;
+        if (jc->is_recursive) {
+            int total_frame = inner_fsize + max_spill_bytes;
+            if (total_frame < 16) total_frame = 16;
+            jc->native_frame_bytes = (uint16_t)total_frame;
 
-        a_bind_special(a, LBL_FUNC_DEOPT);
-        a_mov_imm64(a, 1, 1); /* status = DEOPT */
+            a_bind_special(a, LBL_FUNC_DEOPT);
+            a_mov_imm64(a, 1, 1); /* status = DEOPT */
 
-        a_bind_special(a, LBL_FUNC_RET);
-        int off = 16;
-        if (jc->is_recursive || n_int_pins > 0) {
-            int gprs[6] = { X_TICK, 24, 25, 26, 27, 28 };
-            int ng = 1 + n_int_pins;
-            for (int k = 0; k < ng; k += 2) {
-                int r1 = gprs[k];
-                int r2 = (k + 1 < ng) ? gprs[k + 1] : X_XZR;
-                a_ldp_off(a, r1, r2, off);
-                off += 16;
-            }
-        }
-        if (n_flt_pins > 0) {
-            for (int k = 0; k < n_flt_pins; k += 2) {
-                int d1 = D_PIN0 + k;
-                if (k + 1 < n_flt_pins) {
-                    a_ldp_d_off(a, d1, D_PIN0 + k + 1, off);
+            a_bind_special(a, LBL_FUNC_RET);
+            int off = 16;
+            if (jc->is_recursive || n_int_pins > 0) {
+                int gprs[6] = { X_TICK, 24, 25, 26, 27, 28 };
+                int ng = 1 + n_int_pins;
+                for (int k = 0; k < ng; k += 2) {
+                    int r1 = gprs[k];
+                    int r2 = (k + 1 < ng) ? gprs[k + 1] : X_XZR;
+                    a_ldp_off(a, r1, r2, off);
+                    off += 16;
                 }
-                else {
-                    a_ldr_d(a, d1, X_SP, (size_t)off);
-                }
-                off += 16;
             }
+            if (n_flt_pins > 0) {
+                for (int k = 0; k < n_flt_pins; k += 2) {
+                    int d1 = D_PIN0 + k;
+                    if (k + 1 < n_flt_pins) {
+                        a_ldp_d_off(a, d1, D_PIN0 + k + 1, off);
+                    }
+                    else {
+                        a_ldr_d(a, d1, X_SP, (size_t)off);
+                    }
+                    off += 16;
+                }
+            }
+            a_ldp_post(a, X_FP, X_LR, inner_fsize);
+            a_ret(a);
         }
-        a_ldp_post(a, X_FP, X_LR, inner_fsize);
-        a_ret(a);
+        else {
+            jc->native_frame_bytes = 160;
+            a_bind_special(a, LBL_FUNC_DEOPT);
+            a_mov_imm64(a, 0, 1); /* status = DEOPT */
+            a_bind_special(a, LBL_FUNC_RET);
+            a_emit_loop_epilogue_ret(a);
+        }
     }
 
     return 1;
 }
 
 static AngeloJitCode *
-aj_compile_func(PyCodeObject *code, _PyInterpreterFrame *frame)
+aj_compile_func(PyThreadState *tstate, PyCodeObject *code, _PyInterpreterFrame *frame)
 {
     if (code->co_argcount > 6 || code->co_kwonlyargcount != 0 ||
         code->co_nlocals > AJ_MAX_LOCALS || code->_co_monitoring != NULL)
@@ -6953,6 +11195,9 @@ aj_compile_func(PyCodeObject *code, _PyInterpreterFrame *frame)
     if (frame->f_funcobj == NULL || !PyFunction_Check(frame->f_funcobj))
         return NULL;
 
+    int code_len = (int)Py_SIZE(code);
+    if (code_len <= 0 || code_len >= AJ_MAX_BC_LEN) return NULL;
+
     AngeloJitCode *jc = (AngeloJitCode *)PyMem_RawCalloc(1, sizeof(AngeloJitCode));
     if (jc == NULL) return NULL;
     jc->is_loop = 0;
@@ -6960,7 +11205,15 @@ aj_compile_func(PyCodeObject *code, _PyInterpreterFrame *frame)
     jc->nlocals = (uint8_t)code->co_nlocals;
     jc->code = code;
     jc->co_version = code->co_version;
+    jc->outer_iv_local = 0xFF;
+    jc->hoist_pyfloat_reg = -1;
+    jc->hoist_pylong_reg = -1;
     for (int i = 0; i < AJ_MAX_LOCALS; i++) jc->local_reg[i] = -1;
+
+    if (!aj_prescan_inner_loops(jc, code, 0, code_len)) {
+        PyMem_RawFree(jc);
+        return NULL;
+    }
 
     /* Seed parameter types from live arguments */
     int n_int_args = 0, n_flt_args = 0;
@@ -6996,27 +11249,26 @@ aj_compile_func(PyCodeObject *code, _PyInterpreterFrame *frame)
         return NULL;
     }
 
-    if (!aj_compile_func_pass(jc, code, frame, NULL, ms)) {
+    if (!aj_compile_func_pass(jc, tstate, code, frame, NULL, ms)) {
         PyMem_RawFree(ms);
         PyMem_RawFree(jc);
         return NULL;
     }
-    /* Only JIT functions that actually contain loops or recursion (avoid compiling trivial 2-op functions) */
-    if (!jc->is_recursive) {
-        int has_back = 0;
-        _Py_CODEUNIT *bc = _PyCode_CODE(code);
-        int clen = (int)Py_SIZE(code);
-        for (int pc = 0; pc < clen; pc += aj_instr_size(bc[pc].op.code)) {
-            if (bc[pc].op.code == JUMP_BACKWARD || bc[pc].op.code == JUMP_BACKWARD_NO_INTERRUPT) {
-                has_back = 1;
-                break;
+    /* Disallow FOR_ITER_RANGE inside recursive functions (ctx.inner_* is shared) */
+    if (jc->is_recursive) {
+        for (int li = 0; li < jc->n_inner_loops; li++) {
+            if (jc->inner_loops[li].is_for_range) {
+                PyMem_RawFree(ms);
+                PyMem_RawFree(jc);
+                return NULL;
             }
         }
-        if (!has_back) {
-            PyMem_RawFree(ms);
-            PyMem_RawFree(jc);
-            return NULL;
-        }
+    }
+    /* Only JIT functions that actually contain loops or recursion (avoid compiling trivial 2-op functions) */
+    if (!jc->is_recursive && jc->n_inner_loops == 0) {
+        PyMem_RawFree(ms);
+        PyMem_RawFree(jc);
+        return NULL;
     }
 
     aj_allocate_pins(jc);
@@ -7033,6 +11285,27 @@ aj_compile_func(PyCodeObject *code, _PyInterpreterFrame *frame)
             }
         }
     }
+    else {
+        /* Detect 4x pure-int64 ALU loops inside non-recursive whole functions */
+        for (int li = 0; li < jc->n_inner_loops; li++) {
+            AJInnerLoop *il = &jc->inner_loops[li];
+            int has_child = 0;
+            for (int lj = 0; lj < jc->n_inner_loops; lj++) {
+                if (lj != li && jc->inner_loops[lj].hdr_pc > il->hdr_pc &&
+                    jc->inner_loops[lj].hdr_pc < il->back_end_pc)
+                {
+                    has_child = 1;
+                    break;
+                }
+            }
+            if (!has_child) {
+                aj_detect_pure_alu_unroll(jc, code, il->hdr_pc, il->back_end_pc,
+                                          il->is_for_range, il->iv_local,
+                                          (il->depth == 1) ? 1 : 0, il->depth,
+                                          il->is_unit_step, &il->pure_alu);
+            }
+        }
+    }
 
     Arm64Asm *a = (Arm64Asm *)PyMem_RawMalloc(sizeof(Arm64Asm));
     if (a == NULL) {
@@ -7041,7 +11314,7 @@ aj_compile_func(PyCodeObject *code, _PyInterpreterFrame *frame)
         return NULL;
     }
     a_init(a);
-    int ok = aj_compile_func_pass(jc, code, frame, a, ms);
+    int ok = aj_compile_func_pass(jc, tstate, code, frame, a, ms);
     PyMem_RawFree(ms);
     if (ok) {
         ok = (a_finalize_patches(a) == 0);
@@ -7158,15 +11431,23 @@ _PyAngeloJit_TryLoopOSR(
      *       `done:`, `bail_no_miss:`, or `guard_miss:`! */
     jc->in_use++;
 
-    /* Track acquired PEP 3118 buffer views so EVERY exit path releases all of them! */
+    /* Track acquired PEP 3118 buffer views (containers + sequence iterators) so EVERY exit path releases all! */
     Py_buffer views[AJ_MAX_CONTAINERS];
     int view_acquired[AJ_MAX_CONTAINERS];
+    Py_buffer iter_views[2];
+    int iter_view_acquired[2] = { 0, 0 };
     memset(view_acquired, 0, sizeof(view_acquired));
     #define AJ_RELEASE_ALL_VIEWS() do { \
         for (int _vi = 0; _vi < jc->nconts; _vi++) { \
             if (view_acquired[_vi]) { \
                 PyBuffer_Release(&views[_vi]); \
                 view_acquired[_vi] = 0; \
+            } \
+        } \
+        for (int _ii = 0; _ii < 2; _ii++) { \
+            if (iter_view_acquired[_ii]) { \
+                PyBuffer_Release(&iter_views[_ii]); \
+                iter_view_acquired[_ii] = 0; \
             } \
         } \
     } while (0)
@@ -7193,6 +11474,12 @@ _PyAngeloJit_TryLoopOSR(
     _PyRangeIterObject *rit = NULL;
     _PyListIterObject *lit = NULL;
     _PyTupleIterObject *tit = NULL;
+    PyObject *outer_iter_obj = NULL;
+    AJEnumObject *enum_obj = NULL;
+    AJZipObject *zip_obj = NULL;
+    PyObject *zip_its[2] = { NULL, NULL };
+    PyObject *iter_seq_objs[2] = { NULL, NULL };
+    int64_t orig_iter_len = 0;
 
     if (jc->loop_kind == AJ_LOOP_RANGE) {
         PyObject *it = sp[-1];
@@ -7206,6 +11493,7 @@ _PyAngeloJit_TryLoopOSR(
         ctx.range_len   = (int64_t)rit->len;
         ctx.snap_range_start = ctx.range_start;
         ctx.snap_range_len   = ctx.range_len;
+        orig_iter_len = ctx.range_len;
     }
     else if (jc->loop_kind == AJ_LOOP_LIST) {
         PyObject *it = sp[-1];
@@ -7219,6 +11507,8 @@ _PyAngeloJit_TryLoopOSR(
         ctx.range_len   = (int64_t)(len - lit->it_index);
         ctx.snap_range_start = ctx.range_start;
         ctx.snap_range_len   = ctx.range_len;
+        iter_seq_objs[0] = (PyObject *)lit->it_seq;
+        orig_iter_len = ctx.range_len;
     }
     else if (jc->loop_kind == AJ_LOOP_TUPLE) {
         PyObject *it = sp[-1];
@@ -7232,6 +11522,112 @@ _PyAngeloJit_TryLoopOSR(
         ctx.range_len   = (int64_t)(len - tit->it_index);
         ctx.snap_range_start = ctx.range_start;
         ctx.snap_range_len   = ctx.range_len;
+        iter_seq_objs[0] = (PyObject *)tit->it_seq;
+        orig_iter_len = ctx.range_len;
+    }
+    else if (jc->loop_kind == AJ_LOOP_SEQBUF) {
+        PyObject *it = sp[-1];
+        AJSeqIterInfo si0;
+        int rc0 = aj_acquire_seq_iter(tstate, it, jc->iter0_sit_kind, jc->iter0_buf_fmt,
+                                      jc->iter_tp[0], jc->iter_tp_ver[0],
+                                      jc->iter_ao_tp[0], jc->iter_ao_tp_ver[0],
+                                      &iter_views[0], &iter_view_acquired[0], &si0);
+        if (rc0 < 0) goto guard_miss;
+        if (rc0 == 0) goto bail_no_miss;
+        outer_iter_obj = it;
+        iter_seq_objs[0] = si0.seq;
+        ctx.range_start = si0.start;
+        ctx.range_step  = (int64_t)(uintptr_t)si0.ptr;
+        ctx.range_len   = si0.rem;
+        ctx.snap_range_start = ctx.range_start;
+        ctx.snap_range_len   = ctx.range_len;
+        orig_iter_len = si0.rem;
+    }
+    else if (jc->loop_kind == AJ_LOOP_ENUMERATE) {
+        PyObject *it = sp[-1];
+        if (it == NULL || Py_TYPE(it) != &PyEnum_Type ||
+            PyEnum_Type.tp_basicsize != (Py_ssize_t)sizeof(AJEnumObject))
+            goto guard_miss;
+        enum_obj = (AJEnumObject *)it;
+        if (enum_obj->en_longindex != NULL || enum_obj->en_index >= PY_SSIZE_T_MAX)
+            goto guard_miss;
+        AJSeqIterInfo si0;
+        int rc0 = aj_acquire_seq_iter(tstate, enum_obj->en_sit, jc->iter0_sit_kind, jc->iter0_buf_fmt,
+                                      jc->iter_tp[0], jc->iter_tp_ver[0],
+                                      jc->iter_ao_tp[0], jc->iter_ao_tp_ver[0],
+                                      &iter_views[0], &iter_view_acquired[0], &si0);
+        if (rc0 < 0) goto guard_miss;
+        if (rc0 == 0) goto bail_no_miss;
+        if ((__int128)enum_obj->en_index + (__int128)si0.rem > (__int128)PY_SSIZE_T_MAX)
+            goto guard_miss;
+        if (jc->iter0_sit_kind == AJ_SIT_RANGE) {
+            __int128 end_v = (__int128)si0.start + (__int128)si0.rem * (__int128)si0.step;
+            if (end_v < (__int128)INT64_MIN || end_v > (__int128)INT64_MAX) goto guard_miss;
+        }
+        outer_iter_obj = it;
+        iter_seq_objs[0] = si0.seq;
+        ctx.range_start = si0.start;
+        ctx.range_step  = (jc->iter0_sit_kind == AJ_SIT_RANGE)
+                          ? si0.step : (int64_t)(uintptr_t)si0.ptr;
+        ctx.range_len   = si0.rem;
+        ctx.snap_range_start = ctx.range_start;
+        ctx.snap_range_len   = ctx.range_len;
+        ctx.iter1_idx_end = (int64_t)enum_obj->en_index + si0.rem;
+        orig_iter_len = si0.rem;
+    }
+    else if (jc->loop_kind == AJ_LOOP_ZIP2) {
+        PyObject *it = sp[-1];
+        if (it == NULL || Py_TYPE(it) != &PyZip_Type ||
+            PyZip_Type.tp_basicsize != (Py_ssize_t)sizeof(AJZipObject))
+            goto guard_miss;
+        zip_obj = (AJZipObject *)it;
+        if (zip_obj->strict != 0 || zip_obj->tuplesize != 2 ||
+            zip_obj->ittuple == NULL || !PyTuple_CheckExact(zip_obj->ittuple) ||
+            PyTuple_GET_SIZE(zip_obj->ittuple) != 2)
+            goto guard_miss;
+        zip_its[0] = PyTuple_GET_ITEM(zip_obj->ittuple, 0);
+        zip_its[1] = PyTuple_GET_ITEM(zip_obj->ittuple, 1);
+        if (zip_its[0] == zip_its[1]) goto guard_miss;
+        AJSeqIterInfo si0, si1;
+        int rc0 = aj_acquire_seq_iter(tstate, zip_its[0], jc->iter0_sit_kind, jc->iter0_buf_fmt,
+                                      jc->iter_tp[0], jc->iter_tp_ver[0],
+                                      jc->iter_ao_tp[0], jc->iter_ao_tp_ver[0],
+                                      &iter_views[0], &iter_view_acquired[0], &si0);
+        if (rc0 < 0) goto guard_miss;
+        if (rc0 == 0) goto bail_no_miss;
+        int rc1 = aj_acquire_seq_iter(tstate, zip_its[1], jc->iter1_sit_kind, jc->iter1_buf_fmt,
+                                      jc->iter_tp[1], jc->iter_tp_ver[1],
+                                      jc->iter_ao_tp[1], jc->iter_ao_tp_ver[1],
+                                      &iter_views[1], &iter_view_acquired[1], &si1);
+        if (rc1 < 0) goto guard_miss;
+        if (rc1 == 0) goto bail_no_miss;
+        int64_t min_rem = (si0.rem < si1.rem) ? si0.rem : si1.rem;
+        if (jc->iter0_sit_kind == AJ_SIT_RANGE) {
+            __int128 end0 = (__int128)si0.start + (__int128)min_rem * (__int128)si0.step;
+            if (end0 < (__int128)INT64_MIN || end0 > (__int128)INT64_MAX) goto guard_miss;
+        }
+        if (jc->iter1_sit_kind == AJ_SIT_RANGE) {
+            __int128 span1 = (__int128)min_rem * (__int128)si1.step;
+            __int128 end1  = (__int128)si1.start + span1;
+            if (span1 < (__int128)INT64_MIN || span1 > (__int128)INT64_MAX ||
+                end1  < (__int128)INT64_MIN || end1  > (__int128)INT64_MAX)
+                goto guard_miss;
+        }
+        outer_iter_obj = it;
+        iter_seq_objs[0] = si0.seq;
+        iter_seq_objs[1] = si1.seq;
+        ctx.range_start = si0.start;
+        ctx.range_step  = (jc->iter0_sit_kind == AJ_SIT_RANGE)
+                          ? si0.step : (int64_t)(uintptr_t)si0.ptr;
+        ctx.range_len   = min_rem;
+        ctx.snap_range_start = ctx.range_start;
+        ctx.snap_range_len   = ctx.range_len;
+        ctx.iter0_orig_len = min_rem;
+        ctx.iter1_start = si1.start;
+        ctx.iter1_step  = si1.step;
+        ctx.iter1_idx_end = (jc->iter1_sit_kind == AJ_SIT_RANGE) ? 0 : (si1.start + min_rem);
+        ctx.iter1_ptr   = si1.ptr;
+        orig_iter_len = min_rem;
     }
 
     /* Validate local object guards (local AJ_T_MODULE / AJ_T_INTRINSIC) */
@@ -7483,12 +11879,14 @@ _PyAngeloJit_TryLoopOSR(
     }
 
     /* Unbox & acquire containers (lists, tuples, and PEP 3118 raw buffers). */
+    PyObject *live_conts[AJ_MAX_CONTAINERS];
     for (int i = 0; i < jc->nconts; i++) {
         const AJContSpec *cs = &jc->conts[i];
         PyObject *cobj = NULL;
         if (cs->src_kind == AJ_SRC_LOCAL) cobj = frame->localsplus[cs->src_idx];
         else if (cs->src_kind == AJ_SRC_DEREF) cobj = live_derefs[cs->src_idx];
         else if (cs->src_kind == AJ_SRC_GLOBAL) cobj = live_globals[cs->src_idx];
+        live_conts[i] = cobj;
 
         if (cs->kind == AJ_T_LIST) {
             if (cobj == NULL || !PyList_CheckExact(cobj)) goto guard_miss;
@@ -7519,25 +11917,49 @@ _PyAngeloJit_TryLoopOSR(
         }
     }
 
-    /* Outer loop-invariant BCE verification (proven once before entering native code!) */
-    if (jc->outer_bce_cont_mask != 0) {
+    /* Outer loop-invariant BCE verification (bare + affine, proven once before entering native code!) */
+    if (jc->outer_bce_cont_mask != 0 || jc->n_outer_affine_bce > 0) {
         if (jc->loop_kind != AJ_LOOP_RANGE || ctx.range_len <= 0) goto guard_miss;
         int64_t last = (int64_t)((__int128)ctx.range_start +
                                  (__int128)(ctx.range_len - 1) * (__int128)ctx.range_step);
         int64_t min_i = (ctx.range_step >= 0) ? ctx.range_start : last;
         int64_t max_i = (ctx.range_step >= 0) ? last : ctx.range_start;
-        if (min_i < 0) goto guard_miss;
-        for (int ci = 0; ci < jc->nconts; ci++) {
-            if ((jc->outer_bce_cont_mask & (1U << ci)) != 0) {
-                if (max_i >= ctx.cont_len[ci]) goto guard_miss;
+        if (jc->outer_bce_cont_mask != 0) {
+            if (min_i < 0) goto guard_miss;
+            for (int ci = 0; ci < jc->nconts; ci++) {
+                if ((jc->outer_bce_cont_mask & (1U << ci)) != 0) {
+                    if (max_i >= ctx.cont_len[ci]) goto guard_miss;
+                }
             }
+        }
+        for (int k = 0; k < jc->n_outer_affine_bce; k++) {
+            const AJAffineBCE *ab = &jc->outer_affine_bce[k];
+            __int128 base_v = (ab->base_local >= 0) ? (__int128)ctx.locals_i64[ab->base_local] : 0;
+            __int128 lo = base_v + (__int128)ab->const_off + (__int128)min_i;
+            __int128 hi = base_v + (__int128)ab->const_off + (__int128)max_i;
+            if (lo < 0 || hi >= (__int128)ctx.cont_len[ab->cont_idx]) goto guard_miss;
         }
     }
 
+    /* Validate PEP 709 LIST_APPEND output list (at sp[-2]) and non-aliasing! */
+    if (jc->has_list_append) {
+        if (sp - _PyFrame_Stackbase(frame) < 2) goto guard_miss;
+        PyObject *out_list = sp[-2];
+        if (out_list == NULL || !PyList_CheckExact(out_list)) goto guard_miss;
+        if (out_list == iter_seq_objs[0] || out_list == iter_seq_objs[1]) goto guard_miss;
+        for (int i = 0; i < jc->nconts; i++) {
+            if (out_list == live_conts[i]) goto guard_miss;
+        }
+        ctx.append_list    = (void *)out_list;
+        ctx.append_fn_f64  = (void *)aj_list_append_f64;
+        ctx.append_fn_i64  = (void *)aj_list_append_i64;
+        ctx.append_fn_bool = (void *)aj_list_append_bool;
+    }
+
     /* Pre-declare writeback box arrays.
-     * If the loop mutates any list/buffer (STORE_SUBSCR), pre-allocate worst-case
-     * writeback boxes & inner range iterators BEFORE entering native code so that
-     * writeback after side effects is 100% infallible (zero OOM inconsistency)! */
+     * If the loop mutates any list/buffer (STORE_SUBSCR or LIST_APPEND), pre-allocate
+     * worst-case writeback boxes & inner range iterators BEFORE entering native code so
+     * that writeback after side effects is 100% infallible (zero OOM inconsistency)! */
     int ret_code = 0;
     PyObject *new_locals[AJ_MAX_LOCALS];
     PyObject *new_slots[AJ_MAX_SLOTS];
@@ -7555,7 +11977,7 @@ _PyAngeloJit_TryLoopOSR(
     memset(slot_skip, 0, sizeof(slot_skip));
     int n_new_iters = 0;
 
-    int any_cont_written = 0;
+    int any_cont_written = jc->has_list_append ? 1 : 0;
     for (int i = 0; i < jc->nconts; i++) {
         if (jc->conts[i].written) {
             any_cont_written = 1;
@@ -7778,6 +12200,7 @@ _PyAngeloJit_TryLoopOSR(
     }
 
     /* Phase 2: ALL allocations succeeded -> commit atomically & infallibly! */
+    int64_t iter_consumed = orig_iter_len - ctx.range_len;
     if (jc->loop_kind == AJ_LOOP_RANGE) {
         rit->start = (long)ctx.range_start;
         rit->len   = (status == AJ_STATUS_LOOP_DONE) ? 0L : (long)ctx.range_len;
@@ -7787,6 +12210,17 @@ _PyAngeloJit_TryLoopOSR(
     }
     else if (jc->loop_kind == AJ_LOOP_TUPLE) {
         tit->it_index = (Py_ssize_t)ctx.range_start;
+    }
+    else if (jc->loop_kind == AJ_LOOP_SEQBUF) {
+        aj_advance_seq_iter(outer_iter_obj, jc->iter0_sit_kind, iter_consumed);
+    }
+    else if (jc->loop_kind == AJ_LOOP_ENUMERATE) {
+        enum_obj->en_index += (Py_ssize_t)iter_consumed;
+        aj_advance_seq_iter(enum_obj->en_sit, jc->iter0_sit_kind, iter_consumed);
+    }
+    else if (jc->loop_kind == AJ_LOOP_ZIP2) {
+        aj_advance_seq_iter(zip_its[0], jc->iter0_sit_kind, iter_consumed);
+        aj_advance_seq_iter(zip_its[1], jc->iter1_sit_kind, iter_consumed);
     }
 
     for (int i = 0; i < jc->nlocals; i++) {
@@ -7847,6 +12281,17 @@ _PyAngeloJit_TryLoopOSR(
             (*stack_pointer_ptr)--;
             Py_DECREF(tit);
         }
+        else if (jc->loop_kind == AJ_LOOP_SEQBUF || jc->loop_kind == AJ_LOOP_ENUMERATE ||
+                 jc->loop_kind == AJ_LOOP_ZIP2)
+        {
+            /* Hand back to CPython at target_instr (FOR_ITER) to execute the single final
+             * exhaustion step cleanly at the exact FOR_ITER PC (clears it_seq/ao, consumes
+             * 1 extra item from zip it0 when rem0 > rem1, pops outer_iter_obj, and ensures
+             * any OOM from zip_next attributes its traceback to FOR_ITER, not JUMP_BACKWARD!). */
+            *next_instr_out = target_instr;
+            ret_code = 0;
+            goto done;
+        }
         *next_instr_out = _PyCode_CODE(code) + jc->exhausted_pc;
         ret_code = 1;
         goto done;
@@ -7895,6 +12340,12 @@ bail_no_miss:
             view_acquired[_vi] = 0;
         }
     }
+    for (int _ii = 0; _ii < 2; _ii++) {
+        if (iter_view_acquired[_ii]) {
+            PyBuffer_Release(&iter_views[_ii]);
+            iter_view_acquired[_ii] = 0;
+        }
+    }
     if (--jc->in_use == 0 && jc->pending_free) {
         PyMem_RawFree(jc);
     }
@@ -7905,6 +12356,12 @@ guard_miss:
         if (view_acquired[_vi]) {
             PyBuffer_Release(&views[_vi]);
             view_acquired[_vi] = 0;
+        }
+    }
+    for (int _ii = 0; _ii < 2; _ii++) {
+        if (iter_view_acquired[_ii]) {
+            PyBuffer_Release(&iter_views[_ii]);
+            iter_view_acquired[_ii] = 0;
         }
     }
     if (++jc->miss_count >= 64) {
@@ -7930,7 +12387,9 @@ _PyAngeloJit_TryCallFunc(
     }
 
     PyCodeObject *code = _PyFrame_GetCode(frame);
-    if ((code->co_flags & CO_NO_MONITORING_EVENTS) != 0) {
+    if ((code->co_flags & CO_NO_MONITORING_EVENTS) != 0 ||
+        _Py_atomic_load_uintptr_relaxed(&tstate->eval_breaker) != code->_co_instrumentation_version)
+    {
         return 0;
     }
     void *raw = (void *)code->co_executors;
@@ -7965,7 +12424,7 @@ _PyAngeloJit_TryCallFunc(
         if (++jc->warmup_calls < AJ_FUNC_WARMUP) {
             return 0;
         }
-        AngeloJitCode *compiled = aj_compile_func(code, frame);
+        AngeloJitCode *compiled = aj_compile_func(tstate, code, frame);
         PyMem_RawFree(jc);
         if (compiled == NULL) {
             code->co_executors = (_PyExecutorArray *)AJ_FUNC_BLACKLIST;
@@ -8011,6 +12470,85 @@ _PyAngeloJit_TryCallFunc(
     ctx.expected_instr_ver = code->_co_instrumentation_version;
     ctx.pyfloat_type = (uintptr_t)&PyFloat_Type;
     ctx.pylong_type  = (uintptr_t)&PyLong_Type;
+
+    /* Validate globals / builtins / module attributes (e.g. `range`, `math`, constants) */
+    if (jc->nglobals > 0) {
+        PyDictObject *gdict = (PyDictObject *)frame->f_globals;
+        PyDictObject *bdict = (PyDictObject *)frame->f_builtins;
+        if (gdict == NULL || !PyDict_CheckExact(gdict) ||
+            gdict->ma_values != NULL || !DK_IS_UNICODE(gdict->ma_keys))
+        {
+            return 0;
+        }
+        int bdict_uni = (bdict != NULL && PyDict_CheckExact(bdict) &&
+                         bdict->ma_values == NULL && DK_IS_UNICODE(bdict->ma_keys));
+        int gver_ok = (jc->globals_dk_version != 0 &&
+                       gdict->ma_keys->dk_version == jc->globals_dk_version);
+        int bver_ok = (bdict_uni && jc->builtins_dk_version != 0 &&
+                       bdict->ma_keys->dk_version == jc->builtins_dk_version);
+        PyObject *live_globals[AJ_MAX_GLOBALS];
+        for (int i = 0; i < jc->nglobals; i++) {
+            const AJGlobalSpec *gs = &jc->globals[i];
+            PyObject *val = NULL;
+            if (gs->kind == AJ_G_MODULE) {
+                if (gver_ok && gs->entry_idx < gdict->ma_keys->dk_nentries) {
+                    PyDictUnicodeEntry *ep = &DK_UNICODE_ENTRIES(gdict->ma_keys)[gs->entry_idx];
+                    if (ep->me_key == gs->name) val = ep->me_value;
+                }
+                if (val == NULL && (!aj_dict_lookup_exact_unicode(gdict, gs->name, &val) || val == NULL))
+                    return 0;
+            }
+            else if (gs->kind == AJ_G_BUILTIN) {
+                if (gver_ok && bver_ok && gs->entry_idx < bdict->ma_keys->dk_nentries) {
+                    PyDictUnicodeEntry *ep = &DK_UNICODE_ENTRIES(bdict->ma_keys)[gs->entry_idx];
+                    if (ep->me_key == gs->name) val = ep->me_value;
+                }
+                if (val == NULL) {
+                    if (!bdict_uni) return 0;
+                    PyObject *shadow = NULL;
+                    if (!aj_dict_lookup_exact_unicode(gdict, gs->name, &shadow) || shadow != NULL)
+                        return 0;
+                    if (!aj_dict_lookup_exact_unicode(bdict, gs->name, &val) || val == NULL)
+                        return 0;
+                }
+            }
+            else { /* AJ_G_MOD_ATTR */
+                if (gs->parent_src != AJ_SRC_GLOBAL || gs->parent_idx >= i) return 0;
+                PyObject *mod = live_globals[gs->parent_idx];
+                if (mod == NULL || !PyModule_CheckExact(mod)) return 0;
+                PyDictObject *mdict = (PyDictObject *)((PyModuleObject *)mod)->md_dict;
+                if (mdict == NULL || !PyDict_CheckExact(mdict) ||
+                    mdict->ma_values != NULL || !DK_IS_UNICODE(mdict->ma_keys))
+                    return 0;
+                if (gs->mod_dk_version >= 2 &&
+                    mdict->ma_keys->dk_version == gs->mod_dk_version &&
+                    gs->entry_idx < mdict->ma_keys->dk_nentries)
+                {
+                    PyDictUnicodeEntry *ep = &DK_UNICODE_ENTRIES(mdict->ma_keys)[gs->entry_idx];
+                    if (ep->me_key == gs->name) val = ep->me_value;
+                }
+                if (val == NULL && (!aj_dict_lookup_exact_unicode(mdict, gs->name, &val) || val == NULL))
+                    return 0;
+            }
+            live_globals[i] = val;
+            if (gs->val_type == AJ_T_FLOAT) {
+                if (!aj_unbox_f64(val, &ctx.globals_f64[i])) return 0;
+            }
+            else if (gs->val_type == AJ_T_INT) {
+                if (!aj_unbox_i64(val, &ctx.globals_i64[i])) return 0;
+            }
+            else if (gs->val_type == AJ_T_BOOL) {
+                if (!PyBool_Check(val)) return 0;
+                ctx.globals_i64[i] = (val == Py_True) ? 1 : 0;
+            }
+            else if (gs->val_type == AJ_T_MODULE || gs->val_type == AJ_T_INTRINSIC) {
+                if (val != gs->expected_obj) return 0;
+            }
+            else {
+                return 0;
+            }
+        }
+    }
     /* Cap native ARM64 recursion depth so total C stack usage is <= 128 KiB
      * (safe even on 512 KiB worker pthreads); deeper recursion cleanly deopts
      * to CPython heap frames. */
@@ -8064,6 +12602,9 @@ _PyAngeloJit_TryCallFunc(
     }
     else if (ret_type == AJ_T_BOOL) {
         ret = PyBool_FromLong((long)(ctx.ret_i64 != 0));
+    }
+    else if (ret_type == AJ_T_NONE) {
+        ret = Py_NewRef(Py_None);
     }
     if (ret == NULL) {
         return -1;
