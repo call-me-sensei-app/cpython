@@ -13,6 +13,7 @@
 #include "pycore_function.h"
 #include "pycore_instruments.h"
 #include "pycore_intrinsics.h"
+#include "pycore_angelo_jit.h"
 #include "pycore_jit.h"
 #include "pycore_long.h"          // _PyLong_GetZero()
 #include "pycore_moduleobject.h"  // PyModuleObject
@@ -690,7 +691,11 @@ static _Thread_local int lltrace = 0;
 #endif
 
 #include "opcode_targets.h"
+#undef _PY_CAN_INPLACE_REUSE_LEFT
+#define _PY_CAN_INPLACE_REUSE_LEFT(left) _PY_CAN_INPLACE_REUSE_LEFT_TIER1(left)
 #include "generated_cases.c.h"
+#undef _PY_CAN_INPLACE_REUSE_LEFT
+#define _PY_CAN_INPLACE_REUSE_LEFT(left) 0
 
 TARGET(INSTRUMENTED_LINE)
 {
@@ -1000,7 +1005,11 @@ resume_frame:
 #endif
         {
 
+#undef _PY_CAN_INPLACE_REUSE_LEFT
+#define _PY_CAN_INPLACE_REUSE_LEFT(left) _PY_CAN_INPLACE_REUSE_LEFT_TIER1(left)
 #include "generated_cases.c.h"
+#undef _PY_CAN_INPLACE_REUSE_LEFT
+#define _PY_CAN_INPLACE_REUSE_LEFT(left) 0
 
     /* INSTRUMENTED_LINE has to be here, rather than in bytecodes.c,
      * because it needs to capture frame->instr_ptr before it is updated,

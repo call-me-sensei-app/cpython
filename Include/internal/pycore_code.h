@@ -66,8 +66,12 @@ _py_set_opcode(_Py_CODEUNIT *word, uint8_t opcode)
 
 // We hide some of the newer PyCodeObject fields behind macros.
 // This helps with backporting certain changes to 3.12.
+#ifdef _Py_TIER2
 #define _PyCode_HAS_EXECUTORS(CODE) \
-    (CODE->co_executors != NULL)
+    ((CODE)->co_executors != NULL)
+#else
+#define _PyCode_HAS_EXECUTORS(CODE) (0)
+#endif
 #define _PyCode_HAS_INSTRUMENTATION(CODE) \
     (CODE->_co_instrumentation_version > 0)
 

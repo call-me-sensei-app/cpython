@@ -2,6 +2,7 @@
 
 #include "opcode_ids.h"
 
+#include "pycore_angelo_jit.h"
 #include "pycore_bitutils.h"      // _Py_popcount32
 #include "pycore_call.h"
 #include "pycore_ceval.h"         // _PY_EVAL_EVENTS_BITS
@@ -1753,6 +1754,8 @@ force_instrument_lock_held(PyCodeObject *code, PyInterpreterState *interp)
         _PyCode_Clear_Executors(code);
     }
     _Py_Executors_InvalidateDependency(interp, code, 1);
+#elif defined(ANGELO_NATIVE_JIT)
+    _PyAngeloJit_InvalidateCode(code);
 #endif
     int code_len = (int)Py_SIZE(code);
     /* Exit early to avoid creating instrumentation

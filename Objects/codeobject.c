@@ -1,6 +1,7 @@
 #include "Python.h"
 #include "opcode.h"
 
+#include "pycore_angelo_jit.h"
 #include "pycore_code.h"          // _PyCodeConstructor
 #include "pycore_frame.h"         // FRAME_SPECIALS_SIZE
 #include "pycore_hashtable.h"     // _Py_hashtable_t
@@ -1927,6 +1928,8 @@ code_dealloc(PyCodeObject *co)
     if (co->co_executors != NULL) {
         clear_executors(co);
     }
+#elif defined(ANGELO_NATIVE_JIT)
+    _PyAngeloJit_FreeCode(co);
 #endif
 
     Py_XDECREF(co->co_consts);

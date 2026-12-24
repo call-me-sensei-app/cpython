@@ -193,6 +193,9 @@ dummy_func(
             uintptr_t version = FT_ATOMIC_LOAD_UINTPTR_ACQUIRE(_PyFrame_GetCode(frame)->_co_instrumentation_version);
             assert((version & _PY_EVAL_EVENTS_MASK) == 0);
             DEOPT_IF(eval_breaker != version);
+#if TIER_ONE
+            ANGELO_JIT_TRY_RESUME_FUNC();
+#endif
         }
 
         inst(INSTRUMENTED_RESUME, (--)) {
@@ -2415,6 +2418,8 @@ dummy_func(
                 ADVANCE_ADAPTIVE_COUNTER(this_instr[1].counter);
             }
             #endif  /* ENABLE_SPECIALIZATION */
+            #else
+            ANGELO_JIT_TRY_LOOP_OSR();
             #endif /* _Py_TIER2 */
         }
 

@@ -201,6 +201,98 @@ json_find_first_escape_ascii(const Py_UCS1 *data, Py_ssize_t i, Py_ssize_t len)
     return len;
 }
 
+static inline Py_ssize_t
+json_find_first_special_scan_ucs2(const Py_UCS2 *data, Py_ssize_t i, Py_ssize_t len, int strict)
+{
+#if defined(JSON_SIMD_NEON)
+    const uint16x8_t v_quote = vdupq_n_u16('"');
+    const uint16x8_t v_bslash = vdupq_n_u16('\\');
+    if (strict) {
+        const uint16x8_t v_ctrl = vdupq_n_u16(0x20);
+        while (i + 8 <= len) {
+            uint16x8_t v = vld1q_u16(data + i);
+            uint16x8_t hit = vorrq_u16(
+                vorrq_u16(vceqq_u16(v, v_quote), vceqq_u16(v, v_bslash)),
+                vcltq_u16(v, v_ctrl));
+            uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(vmovn_u16(hit)), 0);
+            if (mask != 0) {
+                return i + (__builtin_ctzll(mask) >> 3);
+            }
+            i += 8;
+        }
+    }
+    else {
+        while (i + 8 <= len) {
+            uint16x8_t v = vld1q_u16(data + i);
+            uint16x8_t hit = vorrq_u16(vceqq_u16(v, v_quote), vceqq_u16(v, v_bslash));
+            uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(vmovn_u16(hit)), 0);
+            if (mask != 0) {
+                return i + (__builtin_ctzll(mask) >> 3);
+            }
+            i += 8;
+        }
+    }
+#elif defined(JSON_SIMD_SSE2)
+    const __m128i v_quote = _mm_set1_epi16('"');
+    const __m128i v_bslash = _mm_set1_epi16('\\');
+    if (strict) {
+        const __m128i v_ctrl_mask = _mm_set1_epi16((short)0xFFE0);
+        const __m128i v_zero = _mm_setzero_si128();
+        while (i + 8 <= len) {
+            __m128i v = _mm_loadu_si128((const __m128i *)(data + i));
+            __m128i hit = _mm_or_si128(
+                _mm_or_si128(_mm_cmpeq_epi16(v, v_quote), _mm_cmpeq_epi16(v, v_bslash)),
+                _mm_cmpeq_epi16(_mm_and_si128(v, v_ctrl_mask), v_zero));
+            int mask = _mm_movemask_epi8(hit);
+            if (mask != 0) {
+#  ifdef _MSC_VER
+                unsigned long idx;
+                _BitScanForward(&idx, (unsigned long)mask);
+                return i + (Py_ssize_t)(idx >> 1);
+#  else
+                return i + (Py_ssize_t)(__builtin_ctz((unsigned int)mask) >> 1);
+#  endif
+            }
+            i += 8;
+        }
+    }
+    else {
+        while (i + 8 <= len) {
+            __m128i v = _mm_loadu_si128((const __m128i *)(data + i));
+            __m128i hit = _mm_or_si128(_mm_cmpeq_epi16(v, v_quote), _mm_cmpeq_epi16(v, v_bslash));
+            int mask = _mm_movemask_epi8(hit);
+            if (mask != 0) {
+#  ifdef _MSC_VER
+                unsigned long idx;
+                _BitScanForward(&idx, (unsigned long)mask);
+                return i + (Py_ssize_t)(idx >> 1);
+#  else
+                return i + (Py_ssize_t)(__builtin_ctz((unsigned int)mask) >> 1);
+#  endif
+            }
+            i += 8;
+        }
+    }
+#endif
+    if (strict) {
+        for (; i < len; i++) {
+            Py_UCS2 c = data[i];
+            if (c == '"' || c == '\\' || c <= 0x1f) {
+                return i;
+            }
+        }
+    }
+    else {
+        for (; i < len; i++) {
+            Py_UCS2 c = data[i];
+            if (c == '"' || c == '\\') {
+                return i;
+            }
+        }
+    }
+    return len;
+}
+
 
 typedef struct _PyScannerObject {
     PyObject_HEAD
@@ -692,6 +784,31 @@ escape_unicode(PyObject *pystr)
         return rval;
     }
 
+    if (kind == PyUnicode_2BYTE_KIND) {
+        const Py_UCS2 *data = (const Py_UCS2 *)input;
+        Py_ssize_t first = json_find_first_special_scan_ucs2(data, 0, input_chars, 1);
+        if (first == input_chars) {
+            if (input_chars > PY_SSIZE_T_MAX - 2) {
+                PyErr_SetString(PyExc_OverflowError, "string is too long to escape");
+                return NULL;
+            }
+            rval = PyUnicode_New(input_chars + 2, maxchar);
+            if (rval == NULL) {
+                return NULL;
+            }
+            Py_UCS2 *output = PyUnicode_2BYTE_DATA(rval);
+            output[0] = '"';
+            if (input_chars > 0) {
+                memcpy(output + 1, data, (size_t)input_chars * sizeof(Py_UCS2));
+            }
+            output[input_chars + 1] = '"';
+#ifdef Py_DEBUG
+            assert(_PyUnicode_CheckConsistency(rval, 1));
+#endif
+            return rval;
+        }
+    }
+
     /* Compute the output size */
     for (i = 0, output_size = 2; i < input_chars; i++) {
         Py_UCS4 c = PyUnicode_READ(kind, input, i);
@@ -1035,6 +1152,18 @@ scanstring_unicode(PyObject *pystr, Py_ssize_t end, int strict, Py_ssize_t *next
                     *next_end_ptr = -1;
                     return NULL;
                 }
+            }
+        }
+    }
+    else if (kind == PyUnicode_2BYTE_KIND) {
+        const Py_UCS2 *data = (const Py_UCS2 *)buf;
+        next = json_find_first_special_scan_ucs2(data, end, len, strict);
+        if (next < len) {
+            c = data[next];
+            if (c <= 0x1f && strict) {
+                raise_errmsg("Invalid control character at", pystr, next);
+                *next_end_ptr = -1;
+                return NULL;
             }
         }
     }
@@ -2387,6 +2516,40 @@ encoder_write_string(PyEncoderObject *s, _PyUnicodeWriter *writer, PyObject *obj
                 out[0] = '"';
                 if (len > 0) {
                     memcpy(out + 1, data, (size_t)len);
+                }
+                out[len + 1] = '"';
+                writer->pos += len + 2;
+                return 0;
+            }
+            if (_PyUnicodeWriter_WriteChar(writer, '"') < 0) {
+                return -1;
+            }
+            if (len > 0 && _PyUnicodeWriter_WriteStr(writer, obj) < 0) {
+                return -1;
+            }
+            return _PyUnicodeWriter_WriteChar(writer, '"');
+        }
+    }
+    else if (s->fast_encode == (PyCFunction)py_encode_basestring &&
+             PyUnicode_KIND(obj) == PyUnicode_2BYTE_KIND)
+    {
+        Py_ssize_t len = PyUnicode_GET_LENGTH(obj);
+        const Py_UCS2 *data = PyUnicode_2BYTE_DATA(obj);
+        Py_ssize_t first = json_find_first_special_scan_ucs2(data, 0, len, 1);
+        if (first == len) {
+            if (len > PY_SSIZE_T_MAX - 2) {
+                PyErr_SetString(PyExc_OverflowError, "string is too long to escape");
+                return -1;
+            }
+            Py_UCS4 maxchar = PyUnicode_MAX_CHAR_VALUE(obj);
+            if (_PyUnicodeWriter_Prepare(writer, len + 2, maxchar) < 0) {
+                return -1;
+            }
+            if (writer->kind == PyUnicode_2BYTE_KIND) {
+                Py_UCS2 *out = (Py_UCS2 *)writer->data + writer->pos;
+                out[0] = '"';
+                if (len > 0) {
+                    memcpy(out + 1, data, (size_t)len * sizeof(Py_UCS2));
                 }
                 out[len + 1] = '"';
                 writer->pos += len + 2;

@@ -401,6 +401,19 @@ GETITEM(PyObject *v, Py_ssize_t i) {
     " in enclosing scope"
 #define NAME_ERROR_MSG "name '%.200s' is not defined"
 
+#if !defined(Py_GIL_DISABLED) && !defined(Py_TRACE_REFS)
+#define _PY_CAN_INPLACE_REUSE_LEFT_TIER1(left) \
+    (Py_REFCNT(left) == 2 && !_Py_IsImmortal(left) && \
+     ((next_instr->op.code == STORE_FAST && \
+       GETLOCAL(next_instr->op.arg) == (left)) || \
+      (next_instr->op.code == STORE_FAST_LOAD_FAST && \
+       GETLOCAL(next_instr->op.arg >> 4) == (left))))
+#else
+#define _PY_CAN_INPLACE_REUSE_LEFT_TIER1(left) 0
+#endif
+/* Enabled in ceval.c only across #include "generated_cases.c.h" (Tier 1). */
+#define _PY_CAN_INPLACE_REUSE_LEFT(left) 0
+
 #define DECREF_INPUTS_AND_REUSE_FLOAT(left, right, dval, result) \
 do { \
     if (Py_REFCNT(left) == 1) { \
@@ -413,6 +426,11 @@ do { \
         _Py_DECREF_NO_DEALLOC(left); \
         result = (right); \
     }\
+    else if (_PY_CAN_INPLACE_REUSE_LEFT(left)) { \
+        ((PyFloatObject *)(left))->ob_fval = (dval); \
+        _Py_DECREF_NO_DEALLOC(right); \
+        result = (left); \
+    } \
     else { \
         result = PyFloat_FromDouble(dval); \
         if ((result) == NULL) GOTO_ERROR(error); \
@@ -436,6 +454,13 @@ do { \
             ((PyLongObject *)(right))->long_value.ob_digit[0] = (digit)(absval); \
             _Py_DECREF_NO_DEALLOC((left)); \
             (result) = (right); \
+        } \
+        else if (_PY_CAN_INPLACE_REUSE_LEFT(left) && \
+                 _PyLong_DigitCount((PyLongObject *)(left)) == 1) { \
+            ((PyLongObject *)(left))->long_value.lv_tag = _new_tag; \
+            ((PyLongObject *)(left))->long_value.ob_digit[0] = (digit)(absval); \
+            _Py_DECREF_NO_DEALLOC((right)); \
+            (result) = (left); \
         } \
         else { \
             (result) = (fallback_fn)((PyLongObject *)(left), (PyLongObject *)(right)); \
@@ -585,3 +610,61 @@ do { \
 #define EXIT_TO_TRACE() goto exit_to_trace
 #define EXIT_TO_TIER1() goto exit_to_tier1
 #define EXIT_TO_TIER1_DYNAMIC() goto exit_to_tier1_dynamic;
+
+#ifdef ANGELO_NATIVE_JIT
+#define ANGELO_JIT_TRY_LOOP_OSR() \
+do { \
+    uint16_t _aj_tag = this_instr[1].cache; \
+    if (_aj_tag != 0xFFFFU) { \
+        if ((_aj_tag & 0xF000U) == 0xA000U || _aj_tag == 0xB000U) { \
+            _PyFrame_SetStackPointer(frame, stack_pointer); \
+            _Py_CODEUNIT *_aj_next = NULL; \
+            int _aj_rc = _PyAngeloJit_TryLoopOSR( \
+                tstate, frame, this_instr, next_instr, &stack_pointer, &_aj_next); \
+            if (_aj_rc > 0) { \
+                next_instr = _aj_next; \
+            } \
+            else if (_aj_rc < 0) { \
+                GOTO_ERROR(error); \
+            } \
+        } \
+        else if ((_aj_tag & 0xFF00U) == 0xB000U) { \
+            this_instr[1].cache = (uint16_t)(_aj_tag - 1U); \
+        } \
+        else { \
+            this_instr[1].cache = 0xB010U; \
+        } \
+    } \
+} while (0)
+
+#define ANGELO_JIT_TRY_RESUME_FUNC() \
+do { \
+    PyCodeObject *_aj_co = _PyFrame_GetCode(frame); \
+    if (oparg == 0 && \
+        (void *)_aj_co->co_executors != (void *)(uintptr_t)1 && \
+        frame->owner != FRAME_OWNED_BY_CSTACK) \
+    { \
+        PyObject *_aj_ret = NULL; \
+        int _aj_rc = _PyAngeloJit_TryCallFunc(tstate, frame, &_aj_ret); \
+        if (_aj_rc > 0) { \
+            _PyFrame_SetStackPointer(frame, stack_pointer); \
+            assert(EMPTY()); \
+            _Py_LeaveRecursiveCallPy(tstate); \
+            _PyInterpreterFrame *_aj_dying = frame; \
+            frame = tstate->current_frame = _aj_dying->previous; \
+            _PyEval_FrameClearAndPop(tstate, _aj_dying); \
+            _PyFrame_StackPush(frame, _aj_ret); \
+            LOAD_SP(); \
+            LOAD_IP(frame->return_offset); \
+            LLTRACE_RESUME_FRAME(); \
+            DISPATCH(); \
+        } \
+        else if (_aj_rc < 0) { \
+            GOTO_ERROR(error); \
+        } \
+    } \
+} while (0)
+#else
+#define ANGELO_JIT_TRY_LOOP_OSR() ((void)0)
+#define ANGELO_JIT_TRY_RESUME_FUNC() ((void)0)
+#endif

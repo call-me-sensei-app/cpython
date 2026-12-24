@@ -116,6 +116,58 @@ Py_LOCAL_INLINE(Py_ssize_t)
 STRINGLIB(rfind_char)(const STRINGLIB_CHAR* s, Py_ssize_t n, STRINGLIB_CHAR ch)
 {
     const STRINGLIB_CHAR *p;
+#if STRINGLIB_SIZEOF_CHAR == 1 && defined(STRINGLIB_SIMD_NEON)
+    if (n >= 16) {
+        const uint8_t *u = (const uint8_t *)s;
+        const uint8x16_t vch = vdupq_n_u8((uint8_t)ch);
+        Py_ssize_t i = n - 16;
+        while (i >= 0) {
+            uint8x16_t eq = vceqq_u8(vld1q_u8(u + i), vch);
+            uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(eq), 4);
+            uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
+            if (mask != 0) {
+                return i + (Py_ssize_t)((63 - __builtin_clzll(mask)) >> 2);
+            }
+            i -= 16;
+        }
+        p = s + (i + 16);
+        while (p > s) {
+            p--;
+            if (*p == ch) {
+                return (p - s);
+            }
+        }
+        return -1;
+    }
+#elif STRINGLIB_SIZEOF_CHAR == 1 && defined(STRINGLIB_SIMD_SSE2)
+    if (n >= 16) {
+        const uint8_t *u = (const uint8_t *)s;
+        const __m128i vch = _mm_set1_epi8((char)ch);
+        Py_ssize_t i = n - 16;
+        while (i >= 0) {
+            int mask = _mm_movemask_epi8(
+                _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(u + i)), vch));
+            if (mask != 0) {
+#  ifdef _MSC_VER
+                unsigned long idx;
+                _BitScanReverse(&idx, (unsigned long)mask);
+                return i + (Py_ssize_t)idx;
+#  else
+                return i + (Py_ssize_t)(31 - __builtin_clz((unsigned int)mask));
+#  endif
+            }
+            i -= 16;
+        }
+        p = s + (i + 16);
+        while (p > s) {
+            p--;
+            if (*p == ch) {
+                return (p - s);
+            }
+        }
+        return -1;
+    }
+#endif
 #ifdef HAVE_MEMRCHR
     /* memrchr() is a GNU extension, available since glibc 2.1.91.  it
        doesn't seem as optimized as memchr(), but is still quite
@@ -920,6 +972,82 @@ STRINGLIB(simd_find_u8)(const STRINGLIB_CHAR *s, Py_ssize_t n,
     }
     return mode == FAST_COUNT ? count : -1;
 }
+
+static Py_ssize_t
+STRINGLIB(simd_rfind_u8)(const STRINGLIB_CHAR *s, Py_ssize_t n,
+                         const STRINGLIB_CHAR *p, Py_ssize_t m)
+{
+    const uint8_t *hs = (const uint8_t *)s;
+    const uint8_t *nd = (const uint8_t *)p;
+    const Py_ssize_t w = n - m;
+    const Py_ssize_t mlast = m - 1;
+    Py_ssize_t i = w - 15;
+    Py_ssize_t false_pos = 0;
+
+#if defined(STRINGLIB_SIMD_NEON)
+    const uint8x16_t vfirst = vdupq_n_u8(nd[0]);
+    const uint8x16_t vlast = vdupq_n_u8(nd[mlast]);
+    while (i >= 0) {
+        uint8x16_t h0 = vld1q_u8(hs + i);
+        uint8x16_t h1 = vld1q_u8(hs + i + mlast);
+        uint8x16_t hit = vandq_u8(vceqq_u8(h0, vfirst), vceqq_u8(h1, vlast));
+        uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(hit), 4);
+        uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
+        if (mask != 0) {
+            while (mask != 0) {
+                Py_ssize_t k = (Py_ssize_t)((63 - __builtin_clzll(mask)) >> 2);
+                if (m == 2 || memcmp(hs + i + k + 1, nd + 1, (size_t)(m - 2)) == 0) {
+                    return i + k;
+                }
+                false_pos++;
+                mask &= ~(0xFULL << (k * 4));
+            }
+            if (false_pos > 64 && i > 256) {
+                return STRINGLIB(default_rfind)(s, i + m - 1, p, m, 0, FAST_RSEARCH);
+            }
+        }
+        i -= 16;
+    }
+#elif defined(STRINGLIB_SIMD_SSE2)
+    const __m128i vfirst = _mm_set1_epi8((char)nd[0]);
+    const __m128i vlast = _mm_set1_epi8((char)nd[mlast]);
+    while (i >= 0) {
+        __m128i h0 = _mm_loadu_si128((const __m128i *)(hs + i));
+        __m128i h1 = _mm_loadu_si128((const __m128i *)(hs + i + mlast));
+        int mask = _mm_movemask_epi8(
+            _mm_and_si128(_mm_cmpeq_epi8(h0, vfirst), _mm_cmpeq_epi8(h1, vlast)));
+        if (mask != 0) {
+            unsigned int umask = (unsigned int)mask;
+            while (umask != 0) {
+#  ifdef _MSC_VER
+                unsigned long idx;
+                _BitScanReverse(&idx, umask);
+                Py_ssize_t k = (Py_ssize_t)idx;
+#  else
+                Py_ssize_t k = (Py_ssize_t)(31 - __builtin_clz(umask));
+#  endif
+                if (m == 2 || memcmp(hs + i + k + 1, nd + 1, (size_t)(m - 2)) == 0) {
+                    return i + k;
+                }
+                false_pos++;
+                umask &= ~(1U << k);
+            }
+            if (false_pos > 64 && i > 256) {
+                return STRINGLIB(default_rfind)(s, i + m - 1, p, m, 0, FAST_RSEARCH);
+            }
+        }
+        i -= 16;
+    }
+#endif
+    for (Py_ssize_t j = i + 15; j >= 0; j--) {
+        if (hs[j] == nd[0] && hs[j + mlast] == nd[mlast] &&
+            (m == 2 || memcmp(hs + j + 1, nd + 1, (size_t)(m - 2)) == 0))
+        {
+            return j;
+        }
+    }
+    return -1;
+}
 #endif
 
 
@@ -980,6 +1108,11 @@ FASTSEARCH(const STRINGLIB_CHAR* s, Py_ssize_t n,
     }
     else {
         /* FAST_RSEARCH */
+#if STRINGLIB_SIZEOF_CHAR == 1 && (defined(STRINGLIB_SIMD_NEON) || defined(STRINGLIB_SIMD_SSE2))
+        if (m <= 64 && n - m >= 32) {
+            return STRINGLIB(simd_rfind_u8)(s, n, p, m);
+        }
+#endif
         return STRINGLIB(default_rfind)(s, n, p, m, maxcount, mode);
     }
 }

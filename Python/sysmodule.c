@@ -15,6 +15,7 @@ Data members:
 */
 
 #include "Python.h"
+#include "pycore_angelo_jit.h"
 #include "pycore_call.h"          // _PyObject_CallNoArgs()
 #include "pycore_ceval.h"         // _PyEval_SetAsyncGenFinalizer()
 #include "pycore_dict.h"          // _PyDict_GetItemWithError()
@@ -2642,8 +2643,21 @@ PyAPI_FUNC(int) PyUnstable_CopyPerfMapFile(const char* parent_filename) {
 }
 
 
+#ifdef ANGELO_NATIVE_JIT
+static PyObject *
+sys__angelo_jit_stats(PyObject *self, PyObject *Py_UNUSED(ignored))
+{
+    return _PyAngeloJit_GetStats();
+}
+#endif
+
+
 static PyMethodDef sys_methods[] = {
     /* Might as well keep this in alphabetic order */
+#ifdef ANGELO_NATIVE_JIT
+    {"_angelo_jit_stats", sys__angelo_jit_stats, METH_NOARGS,
+     "Return Angelo native JIT diagnostic counters."},
+#endif
     SYS_ADDAUDITHOOK_METHODDEF
     {"audit", _PyCFunction_CAST(sys_audit), METH_FASTCALL, audit_doc },
     {"breakpointhook", _PyCFunction_CAST(sys_breakpointhook),

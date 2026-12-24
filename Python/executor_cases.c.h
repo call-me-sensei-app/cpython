@@ -27,6 +27,9 @@
                 UOP_STAT_INC(uopcode, miss);
                 JUMP_TO_JUMP_TARGET();
             }
+            #if TIER_ONE
+            ANGELO_JIT_TRY_RESUME_FUNC();
+            #endif
             break;
         }
 

@@ -451,6 +451,7 @@ PYTHON_OBJS=	\
 		Python/instrumentation.o \
 		Python/instruction_sequence.o \
 		Python/intrinsics.o \
+		Python/angelo_jit.o \
 		Python/jit.o \
 		Python/legacy_tracing.o \
 		Python/lock.o \
@@ -1991,6 +1992,11 @@ Python/optimizer.o: \
 		$(srcdir)/Python/executor_cases.c.h \
 		$(srcdir)/Include/internal/pycore_opcode_metadata.h \
 		$(srcdir)/Include/internal/pycore_optimizer.h
+
+Python/angelo_jit.o: \
+		$(srcdir)/Python/angelo_jit.c \
+		$(srcdir)/Include/internal/pycore_angelo_jit.h \
+		$(srcdir)/Include/internal/pycore_opcode_metadata.h
 
 Python/optimizer_analysis.o: \
 		$(srcdir)/Include/internal/pycore_opcode_metadata.h \

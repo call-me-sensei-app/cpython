@@ -2,6 +2,7 @@
 
 #include "Python.h"
 
+#include "pycore_angelo_jit.h"
 #include "pycore_call.h"          // _PyObject_CallMethod()
 #include "pycore_ceval.h"         // _PyEval_FiniGIL()
 #include "pycore_codecs.h"        // _PyCodec_Lookup()
@@ -1930,6 +1931,9 @@ finalize_interp_clear(PyThreadState *tstate)
         _PyArg_Fini();
         _Py_ClearFileSystemEncoding();
         _PyPerfTrampoline_Fini();
+#ifdef ANGELO_NATIVE_JIT
+        _PyAngeloJit_Fini();
+#endif
     }
 
     finalize_interp_types(tstate->interp);
