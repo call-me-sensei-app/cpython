@@ -10,6 +10,9 @@
 #include "Python.h"
 
 #include "zlib.h"
+#ifdef HAVE_LIBDEFLATE
+#  include "libdeflate.h"
+#endif
 #include "stdbool.h"
 #include <stddef.h>               // offsetof()
 
@@ -199,6 +202,11 @@ typedef struct {
     PyTypeObject *Decomptype;
     PyTypeObject *ZlibDecompressorType;
     PyObject *ZlibError;
+#ifdef HAVE_LIBDEFLATE
+    PyThread_type_lock ld_lock;
+    struct libdeflate_compressor *ld_comp[10];
+    struct libdeflate_decompressor *ld_decomp;
+#endif
 } zlibstate;
 
 static inline zlibstate*
@@ -341,6 +349,81 @@ zlib_compress_impl(PyObject *module, Py_buffer *data, int level, int wbits)
     Byte *ibuf = data->buf;
     Py_ssize_t ibuflen = data->len;
 
+#ifdef HAVE_LIBDEFLATE
+    if ((wbits == MAX_WBITS || wbits == -MAX_WBITS || wbits == MAX_WBITS + 16) &&
+        ((level >= 1 && level <= 9) || level == Z_DEFAULT_COMPRESSION) &&
+        ibuflen >= 0 && (uint64_t)ibuflen <= (1ULL << 30))
+    {
+        int ld_level = (level == Z_DEFAULT_COMPRESSION) ? 6 : level;
+        struct libdeflate_compressor *comp = NULL;
+        if (state->ld_lock != NULL && PyThread_acquire_lock(state->ld_lock, NOWAIT_LOCK)) {
+            comp = state->ld_comp[ld_level];
+            state->ld_comp[ld_level] = NULL;
+            PyThread_release_lock(state->ld_lock);
+        }
+        if (comp == NULL) {
+            comp = libdeflate_alloc_compressor(ld_level);
+        }
+        if (comp != NULL) {
+            size_t bound;
+            if (wbits == MAX_WBITS) {
+                bound = libdeflate_zlib_compress_bound(comp, (size_t)ibuflen);
+            }
+            else if (wbits == -MAX_WBITS) {
+                bound = libdeflate_deflate_compress_bound(comp, (size_t)ibuflen);
+            }
+            else {
+                bound = libdeflate_gzip_compress_bound(comp, (size_t)ibuflen);
+            }
+            if (bound <= (size_t)PY_SSIZE_T_MAX) {
+                PyObject *ret = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)bound);
+                if (ret == NULL) {
+                    libdeflate_free_compressor(comp);
+                    return NULL;
+                }
+                size_t out_len;
+                char *out_buf = PyBytes_AS_STRING(ret);
+                Py_BEGIN_ALLOW_THREADS
+                if (wbits == MAX_WBITS) {
+                    out_len = libdeflate_zlib_compress(
+                        comp, ibuf, (size_t)ibuflen, out_buf, bound);
+                }
+                else if (wbits == -MAX_WBITS) {
+                    out_len = libdeflate_deflate_compress(
+                        comp, ibuf, (size_t)ibuflen, out_buf, bound);
+                }
+                else {
+                    out_len = libdeflate_gzip_compress(
+                        comp, ibuf, (size_t)ibuflen, out_buf, bound);
+                }
+                Py_END_ALLOW_THREADS
+                if (state->ld_lock != NULL && PyThread_acquire_lock(state->ld_lock, NOWAIT_LOCK)) {
+                    if (state->ld_comp[ld_level] == NULL) {
+                        state->ld_comp[ld_level] = comp;
+                        comp = NULL;
+                    }
+                    PyThread_release_lock(state->ld_lock);
+                }
+                if (comp != NULL) {
+                    libdeflate_free_compressor(comp);
+                }
+                if (out_len > 0) {
+                    if ((Py_ssize_t)out_len != (Py_ssize_t)bound &&
+                        _PyBytes_Resize(&ret, (Py_ssize_t)out_len) < 0)
+                    {
+                        return NULL;
+                    }
+                    return ret;
+                }
+                Py_DECREF(ret);
+            }
+            else {
+                libdeflate_free_compressor(comp);
+            }
+        }
+    }
+#endif
+
     if (OutputBuffer_InitAndGrow(&buffer, -1, &zst.next_out, &zst.avail_out) < 0) {
         goto error;
     }
@@ -446,6 +529,123 @@ zlib_decompress_impl(PyObject *module, Py_buffer *data, int wbits,
     } else if (bufsize == 0) {
         bufsize = 1;
     }
+
+#ifdef HAVE_LIBDEFLATE
+    ibuf = data->buf;
+    ibuflen = data->len;
+    if (ibuflen > 0 && (uint64_t)ibuflen <= (1ULL << 28) &&
+        (wbits == MAX_WBITS || wbits == 0 || wbits == -MAX_WBITS ||
+         wbits == MAX_WBITS + 16 || wbits == MAX_WBITS + 32))
+    {
+        int ld_kind = 0; /* 1=zlib, 2=raw, 3=gzip */
+        if (wbits == -MAX_WBITS) {
+            ld_kind = 2;
+        }
+        else if (wbits == MAX_WBITS + 16) {
+            ld_kind = 3;
+        }
+        else if (wbits == MAX_WBITS + 32) {
+            ld_kind = (ibuflen >= 2 && ibuf[0] == 0x1f && ibuf[1] == 0x8b) ? 3 : 1;
+        }
+        else {
+            ld_kind = 1;
+        }
+
+        struct libdeflate_decompressor *decomp = NULL;
+        if (state->ld_lock != NULL && PyThread_acquire_lock(state->ld_lock, NOWAIT_LOCK)) {
+            decomp = state->ld_decomp;
+            state->ld_decomp = NULL;
+            PyThread_release_lock(state->ld_lock);
+        }
+        if (decomp == NULL) {
+            decomp = libdeflate_alloc_decompressor();
+        }
+        if (decomp != NULL) {
+            const size_t ld_max_cap = 64ULL * 1024ULL * 1024ULL;
+            size_t cap = (size_t)bufsize;
+            if (ld_kind == 3 && ibuflen >= 18) {
+                uint32_t isize =
+                    ((uint32_t)ibuf[ibuflen - 4]) |
+                    ((uint32_t)ibuf[ibuflen - 3] << 8) |
+                    ((uint32_t)ibuf[ibuflen - 2] << 16) |
+                    ((uint32_t)ibuf[ibuflen - 1] << 24);
+                if (isize > 0 && isize <= ld_max_cap &&
+                    isize <= (size_t)ibuflen * 64ULL)
+                {
+                    cap = (size_t)isize;
+                }
+            }
+            else {
+                size_t est = (size_t)ibuflen * 4ULL;
+                if (est > cap) {
+                    cap = est;
+                }
+                if (cap < 16384ULL) {
+                    cap = 16384ULL;
+                }
+                if (cap > DEF_MAX_INITIAL_BUF_SIZE) {
+                    cap = DEF_MAX_INITIAL_BUF_SIZE;
+                }
+            }
+
+            PyObject *ret = NULL;
+            enum libdeflate_result lres = LIBDEFLATE_BAD_DATA;
+            size_t actual_out = 0;
+
+            for (int attempt = 0; attempt < 4; attempt++) {
+                ret = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)cap);
+                if (ret == NULL) {
+                    PyErr_Clear();
+                    break;
+                }
+                char *out_buf = PyBytes_AS_STRING(ret);
+                Py_BEGIN_ALLOW_THREADS
+                if (ld_kind == 1) {
+                    lres = libdeflate_zlib_decompress(
+                        decomp, ibuf, (size_t)ibuflen, out_buf, cap, &actual_out);
+                }
+                else if (ld_kind == 2) {
+                    lres = libdeflate_deflate_decompress(
+                        decomp, ibuf, (size_t)ibuflen, out_buf, cap, &actual_out);
+                }
+                else {
+                    lres = libdeflate_gzip_decompress(
+                        decomp, ibuf, (size_t)ibuflen, out_buf, cap, &actual_out);
+                }
+                Py_END_ALLOW_THREADS
+                if (lres == LIBDEFLATE_SUCCESS) {
+                    break;
+                }
+                Py_CLEAR(ret);
+                if (lres != LIBDEFLATE_INSUFFICIENT_SPACE || cap >= ld_max_cap) {
+                    break;
+                }
+                cap = (cap <= ld_max_cap / 4ULL) ? (cap * 4ULL) : ld_max_cap;
+            }
+
+            if (state->ld_lock != NULL && PyThread_acquire_lock(state->ld_lock, NOWAIT_LOCK)) {
+                if (state->ld_decomp == NULL) {
+                    state->ld_decomp = decomp;
+                    decomp = NULL;
+                }
+                PyThread_release_lock(state->ld_lock);
+            }
+            if (decomp != NULL) {
+                libdeflate_free_decompressor(decomp);
+            }
+
+            if (ret != NULL && lres == LIBDEFLATE_SUCCESS) {
+                if ((Py_ssize_t)actual_out != PyBytes_GET_SIZE(ret) &&
+                    _PyBytes_Resize(&ret, (Py_ssize_t)actual_out) < 0)
+                {
+                    return NULL;
+                }
+                return ret;
+            }
+            Py_XDECREF(ret);
+        }
+    }
+#endif
 
     if (OutputBuffer_WindowInitWithSize(&buffer, &window, bufsize,
                                         &zst.next_out, &zst.avail_out) < 0) {
@@ -2058,6 +2258,25 @@ zlib_traverse(PyObject *mod, visitproc visit, void *arg)
 static void
 zlib_free(void *mod)
 {
+#ifdef HAVE_LIBDEFLATE
+    zlibstate *state = get_zlib_state((PyObject *)mod);
+    if (state != NULL) {
+        for (int i = 0; i < 10; i++) {
+            if (state->ld_comp[i] != NULL) {
+                libdeflate_free_compressor(state->ld_comp[i]);
+                state->ld_comp[i] = NULL;
+            }
+        }
+        if (state->ld_decomp != NULL) {
+            libdeflate_free_decompressor(state->ld_decomp);
+            state->ld_decomp = NULL;
+        }
+        if (state->ld_lock != NULL) {
+            PyThread_free_lock(state->ld_lock);
+            state->ld_lock = NULL;
+        }
+    }
+#endif
     zlib_clear((PyObject *)mod);
 }
 
@@ -2065,6 +2284,9 @@ static int
 zlib_exec(PyObject *mod)
 {
     zlibstate *state = get_zlib_state(mod);
+#ifdef HAVE_LIBDEFLATE
+    state->ld_lock = PyThread_allocate_lock();
+#endif
 
     state->Comptype = (PyTypeObject *)PyType_FromModuleAndSpec(
         mod, &Comptype_spec, NULL);
@@ -2142,6 +2364,12 @@ zlib_exec(PyObject *mod)
     if (PyModule_AddStringConstant(mod, "__version__", "1.0") < 0) {
         return -1;
     }
+#ifdef HAVE_LIBDEFLATE
+    if (PyModule_AddStringConstant(mod, "_LIBDEFLATE_VERSION",
+                                   LIBDEFLATE_VERSION_STRING) < 0) {
+        return -1;
+    }
+#endif
     return 0;
 }
 

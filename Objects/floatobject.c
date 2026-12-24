@@ -6,6 +6,7 @@
 #include "Python.h"
 #include "pycore_abstract.h"      // _PyNumber_Index()
 #include "pycore_dtoa.h"          // _Py_dg_dtoa()
+#include "pycore_eisel_lemire.h"  // _py_schubfach_format_repr()
 #include "pycore_floatobject.h"   // _PyFloat_FormatAdvancedWriter()
 #include "pycore_initconfig.h"    // _PyStatus_OK()
 #include "pycore_interp.h"        // _Py_float_freelist
@@ -374,10 +375,18 @@ convert_to_double(PyObject **v, double *dbl)
 static PyObject *
 float_repr(PyFloatObject *v)
 {
+    double val = PyFloat_AS_DOUBLE(v);
+#ifdef _PY_HAVE_FAST_FLOAT
+    if (Py_IS_FINITE(val)) {
+        char sbuf[32];
+        int len = _py_schubfach_format_repr(val, sbuf);
+        return _PyUnicode_FromASCII(sbuf, len);
+    }
+#endif
     PyObject *result;
     char *buf;
 
-    buf = PyOS_double_to_string(PyFloat_AS_DOUBLE(v),
+    buf = PyOS_double_to_string(val,
                                 'r', 0,
                                 Py_DTSF_ADD_DOT_0,
                                 NULL);

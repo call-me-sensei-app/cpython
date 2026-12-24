@@ -239,16 +239,74 @@ def _build_workloads():
             total += len(marshal.dumps(code))
         return total
 
+    # 9. Float parsing & repr formatting (Eisel-Lemire + Schubfach)
+    float_strs = [
+        f"{((i % 997) - 498) * 0.13729183:.8f}" if (i & 3) else f"{(i + 1) * 3.141592653589793e-7:.15e}"
+        for i in range(4000)
+    ]
+    float_vals = [float(s) for s in float_strs]
+
+    def bench_float_parse():
+        acc = 0.0
+        for _ in range(25):
+            for s in float_strs:
+                acc += float(s)
+        return round(acc, 3)
+
+    def bench_float_repr():
+        total = 0
+        for _ in range(25):
+            for v in float_vals:
+                total += len(repr(v))
+        return total
+
+    # 10. Substring search & char count (SIMD fastsearch)
+    search_hay = (
+        "alpha_beta_gamma_delta_epsilon_zeta_eta_theta_iota_kappa_lambda_mu "
+        "path/to/engine/assets/character_rig_lod0_skin.glb "
+    ) * 4000
+
+    def bench_str_find_count():
+        total = 0
+        for _ in range(40):
+            total += search_hay.count("character_rig_lod0")
+            total += search_hay.count("_")
+            total += search_hay.find("nonexistent_sentinel_xyz")
+        return total
+
+    # 11. Mixed ASCII + CJK UTF-8 decode (SIMD widening in codecs.h)
+    mixed_utf8_bytes = (
+        '{"asset":"/assets/hero/lod0/mesh_part.glb","name":"ヒーロー衣装_v2","ok":true}\n' * 8000
+    ).encode("utf-8")
+
+    def bench_utf8_decode_mixed():
+        total = 0
+        for _ in range(30):
+            total += len(mixed_utf8_bytes.decode("utf-8"))
+        return total
+
+    # 12. Pure Python compact integer arithmetic
+    def bench_int_arith():
+        acc = 1000
+        for i in range(1, 120000):
+            acc = (acc + i * 3) - (i + 7)
+        return acc
+
     return [
         ("pure_py_loop", bench_pure_py),
         ("pure_py_recursion", bench_recursion),
+        ("pure_py_int_arith", bench_int_arith),
         ("json_dumps_ascii", bench_json_dumps_ascii),
         ("json_dumps_utf8", bench_json_dumps_utf8),
         ("json_dumps_longstr", bench_json_dumps_longstr),
         ("json_loads", bench_json_loads),
         ("json_loads_longstr", bench_json_loads_longstr),
+        ("float_parse", bench_float_parse),
+        ("float_repr", bench_float_repr),
+        ("str_find_count", bench_str_find_count),
         ("utf8_decode_1mb", bench_utf8_decode_1mb),
         ("utf8_decode_small", bench_utf8_decode_small),
+        ("utf8_decode_mixed", bench_utf8_decode_mixed),
         ("zlib_compress_l6", bench_zlib_compress),
         ("zlib_decompress", bench_zlib_decompress),
         ("sha256_64mb", bench_sha256_64mb),

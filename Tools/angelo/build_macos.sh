@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Turnkey macOS build script for call-me-sensei-app/cpython (CPython 3.13.13).
-# Builds static zlib-ng (compat mode) + ASM-enabled OpenSSL 3.5.6 + CPython 3.13
-# with --with-tail-call-interp (when supported by Clang), PGO, and ThinLTO.
+# Builds static zlib-ng (compat mode) + static libdeflate + ASM-enabled OpenSSL 3.5.6
+# + CPython 3.13 with Angelo Clang 24 (when installed) or Xcode Clang,
+# --with-tail-call-interp, PGO, ThinLTO, and Ext-TSP block placement.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -11,17 +12,22 @@ PREFIX=""
 WORK_DIR=""
 OPENSSL_DIR=""
 ZLIBNG_DIR=""
+LIBDEFLATE_DIR=""
+COMPILER="auto"
 JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 8)"
 ENABLE_TAIL_CALL="auto"
 ENABLE_PGO="1"
 ENABLE_LTO="thin"
 ENABLE_ZLIBNG="1"
+ENABLE_LIBDEFLATE="1"
 SEAL_BYTECODE="0"
 DISABLE_TEST_MODULES="0"
 MACOSX_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
 
 ZLIBNG_VERSION="2.3.3"
 ZLIBNG_SHA256="f9c65aa9c852eb8255b636fd9f07ce1c406f061ec19a2e7d508b318ca0c907d1"
+LIBDEFLATE_VERSION="1.27"
+LIBDEFLATE_SHA256="ba2050017be82bac2b18b0bb0e27f1991fc2365cbe5ad5582e05371c617ab1cb"
 OPENSSL_VERSION="3.5.6"
 OPENSSL_SHA256="deae7c80cba99c4b4f940ecadb3c3338b13cb77418409238e57d7f31f2a3b736"
 
@@ -32,9 +38,12 @@ Usage: $0 --prefix <install-dir> [options]
 Options:
   --prefix DIR            Installation prefix (required)
   --work-dir DIR          Out-of-tree scratch build dir (default: <prefix>.build)
+  --cc COMPILER           C compiler path or 'auto' (prefers Angelo Clang 24 if installed)
   --openssl-dir DIR       Use existing OpenSSL prefix instead of building 3.5.6
   --zlibng-dir DIR        Use existing zlib-ng compat prefix instead of building 2.3.3
   --no-zlibng             Link system zlib instead of zlib-ng
+  --libdeflate-dir DIR    Use existing libdeflate prefix instead of building 1.27
+  --no-libdeflate         Disable libdeflate one-shot zlib acceleration
   --tail-call             Force --with-tail-call-interp
   --no-tail-call          Disable --with-tail-call-interp (use computed gotos)
   --no-pgo                Skip Profile-Guided Optimization
@@ -50,9 +59,12 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --prefix) PREFIX="$2"; shift 2 ;;
         --work-dir) WORK_DIR="$2"; shift 2 ;;
+        --cc) COMPILER="$2"; shift 2 ;;
         --openssl-dir) OPENSSL_DIR="$2"; shift 2 ;;
         --zlibng-dir) ZLIBNG_DIR="$2"; shift 2 ;;
         --no-zlibng) ENABLE_ZLIBNG="0"; shift ;;
+        --libdeflate-dir) LIBDEFLATE_DIR="$2"; shift 2 ;;
+        --no-libdeflate) ENABLE_LIBDEFLATE="0"; shift ;;
         --tail-call) ENABLE_TAIL_CALL="1"; shift ;;
         --no-tail-call) ENABLE_TAIL_CALL="0"; shift ;;
         --no-pgo) ENABLE_PGO="0"; shift ;;
@@ -70,10 +82,60 @@ PREFIX="$(mkdir -p "$PREFIX" && cd "$PREFIX" && pwd)"
 WORK_DIR="${WORK_DIR:-${PREFIX}.build}"
 mkdir -p "$WORK_DIR/downloads" "$WORK_DIR/build-python"
 
-export CC=clang
-export CXX=clang++
+SDKROOT="$(xcrun --show-sdk-path)"
+export SDKROOT
 export MACOSX_DEPLOYMENT_TARGET="$MACOSX_TARGET"
 ARCH="$(uname -m)"
+
+# Prefer Angelo Clang 24 when installed (and capable of PGO if requested).
+USE_ANGELO_LLVM="0"
+if [[ "$COMPILER" == "auto" ]]; then
+    for cand_root in "${COMPILER_TOOLCHAIN_LLVM_DIR:-}" "$HOME/.compiler-toolchain/llvm"; do
+        if [[ -n "$cand_root" && -x "$cand_root/bin/clang" && -x "$cand_root/bin/ld64.lld" ]]; then
+            pgo_ok="1"
+            if [[ "$ENABLE_PGO" == "1" ]]; then
+                if ! echo 'int main(void){return 0;}' \
+                    | "$cand_root/bin/clang" -isysroot "$SDKROOT" -fprofile-instr-generate -fuse-ld=lld -x c - -o "$WORK_DIR/.pgo_probe" 2>/dev/null; then
+                    pgo_ok="0"
+                fi
+                rm -f "$WORK_DIR/.pgo_probe"
+            fi
+            if [[ "$pgo_ok" == "1" ]]; then
+                export CC="$cand_root/bin/clang"
+                export CXX="$cand_root/bin/clang++"
+                USE_ANGELO_LLVM="1"
+                ANGELO_LLVM_BIN="$cand_root/bin"
+                break
+            fi
+        fi
+    done
+    if [[ "$USE_ANGELO_LLVM" == "0" ]]; then
+        export CC=clang
+        export CXX=clang++
+    fi
+else
+    export CC="$COMPILER"
+    export CXX="${COMPILER%clang}clang++"
+    if [[ "$CC" == */clang && -x "$(dirname "$CC")/ld64.lld" ]]; then
+        USE_ANGELO_LLVM="1"
+        ANGELO_LLVM_BIN="$(dirname "$CC")"
+    fi
+fi
+
+echo "Using C compiler: $CC ($("$CC" --version | head -n 1))"
+
+if [[ "$USE_ANGELO_LLVM" == "1" ]]; then
+    export AR="$ANGELO_LLVM_BIN/llvm-ar"
+    export RANLIB="$ANGELO_LLVM_BIN/llvm-ranlib"
+    export LLVM_AR="$ANGELO_LLVM_BIN/llvm-ar"
+    export LLVM_PROFDATA="$ANGELO_LLVM_BIN/llvm-profdata"
+    export CFLAGS="${CFLAGS:-} -isysroot $SDKROOT"
+    export LDFLAGS="${LDFLAGS:-} -isysroot $SDKROOT -fuse-ld=lld"
+fi
+
+if [[ "$ENABLE_LTO" == "thin" ]]; then
+    export LDFLAGS="${LDFLAGS:-} -Wl,-mllvm,-enable-ext-tsp-block-placement=1"
+fi
 
 download_verified() {
     local url="$1" dest="$2" expected="$3"
@@ -105,6 +167,7 @@ if [[ "$ENABLE_ZLIBNG" == "1" ]]; then
             mkdir -p "$WORK_DIR/src-zlibng"
             tar -xzf "$local_tar" -C "$WORK_DIR/src-zlibng" --strip-components=1
             cmake -S "$WORK_DIR/src-zlibng" -B "$WORK_DIR/build-zlibng" \
+                -DCMAKE_C_COMPILER="$CC" \
                 -DCMAKE_BUILD_TYPE=Release \
                 -DCMAKE_INSTALL_PREFIX="$ZLIBNG_DIR" \
                 -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_TARGET" \
@@ -119,6 +182,36 @@ if [[ "$ENABLE_ZLIBNG" == "1" ]]; then
     fi
     ZLIB_ENV_CFLAGS="-I${ZLIBNG_DIR}/include"
     ZLIB_ENV_LIBS="${ZLIBNG_DIR}/lib/libz.a"
+fi
+
+# 1b. Build static libdeflate for one-shot zlib.compress/zlib.decompress acceleration.
+if [[ "$ENABLE_LIBDEFLATE" == "1" ]]; then
+    if [[ -z "$LIBDEFLATE_DIR" ]]; then
+        LIBDEFLATE_DIR="$WORK_DIR/deps/libdeflate"
+        if [[ ! -f "$LIBDEFLATE_DIR/lib/libdeflate.a" ]]; then
+            local_tar="$WORK_DIR/downloads/libdeflate-v${LIBDEFLATE_VERSION}.tar.gz"
+            download_verified \
+                "https://github.com/ebiggers/libdeflate/archive/refs/tags/v${LIBDEFLATE_VERSION}.tar.gz" \
+                "$local_tar" "$LIBDEFLATE_SHA256"
+            rm -rf "$WORK_DIR/src-libdeflate" "$WORK_DIR/build-libdeflate"
+            mkdir -p "$WORK_DIR/src-libdeflate"
+            tar -xzf "$local_tar" -C "$WORK_DIR/src-libdeflate" --strip-components=1
+            cmake -S "$WORK_DIR/src-libdeflate" -B "$WORK_DIR/build-libdeflate" \
+                -DCMAKE_C_COMPILER="$CC" \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_INSTALL_PREFIX="$LIBDEFLATE_DIR" \
+                -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_TARGET" \
+                -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+                -DLIBDEFLATE_BUILD_STATIC_LIB=ON \
+                -DLIBDEFLATE_BUILD_SHARED_LIB=OFF \
+                -DLIBDEFLATE_BUILD_GZIP=OFF \
+                -DLIBDEFLATE_BUILD_TESTS=OFF
+            cmake --build "$WORK_DIR/build-libdeflate" -j "$JOBS"
+            cmake --install "$WORK_DIR/build-libdeflate"
+        fi
+    fi
+    ZLIB_ENV_CFLAGS="${ZLIB_ENV_CFLAGS:+$ZLIB_ENV_CFLAGS }-DHAVE_LIBDEFLATE=1 -I${LIBDEFLATE_DIR}/include"
+    ZLIB_ENV_LIBS="${ZLIB_ENV_LIBS:+$ZLIB_ENV_LIBS }${LIBDEFLATE_DIR}/lib/libdeflate.a"
 fi
 
 # 2. Build static OpenSSL 3.5.6 with hardware ASM (ARMv8 / x86_64) unless provided.
@@ -163,7 +256,7 @@ if [[ "$ENABLE_TAIL_CALL" == "1" ]]; then
     CFG_ARGS+=("--with-tail-call-interp")
 elif [[ "$ENABLE_TAIL_CALL" == "auto" ]]; then
     if echo 'int f(int x); __attribute__((preserve_none)) int g(int x) { __attribute__((musttail)) return g(x); }' \
-        | clang -x c -c - -o /dev/null 2>/dev/null; then
+        | "$CC" -isysroot "$SDKROOT" -x c -c - -o /dev/null 2>/dev/null; then
         CFG_ARGS+=("--with-tail-call-interp")
     fi
 fi
@@ -190,7 +283,7 @@ if [[ "$ENABLE_PGO" == "1" ]]; then
     MAKE_ARGS+=("PROFILE_TASK=$SRC_DIR/Tools/angelo/pgo_workload.py")
 fi
 
-make -j "$JOBS" "${MAKE_ARGS[@]}"
+make -j "$JOBS" ${MAKE_ARGS[@]+"${MAKE_ARGS[@]}"}
 make install
 
 if [[ "$SEAL_BYTECODE" == "1" ]]; then

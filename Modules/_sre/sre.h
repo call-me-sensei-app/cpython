@@ -107,6 +107,16 @@ typedef struct {
     SRE_REPEAT *repeat_pool_used;
     SRE_REPEAT *repeat_pool_unused;
     unsigned int sigcount;
+    /* Cached 1-byte SIMD search prefilter (built once per SRE_STATE) */
+    int pf1_state;  /* 0 = unbuilt, 1 = active, -1 = none */
+    unsigned char pf1_kind;
+    unsigned char pf1_byte0;
+    unsigned char pf1_needs_wb;
+    unsigned char pf1_bmp[32];
+    unsigned char pf1_lo0[16];
+    unsigned char pf1_hi0[16];
+    unsigned char pf1_lo1[16];
+    unsigned char pf1_hi1[16];
 #ifdef Py_DEBUG
     int fail_after_count;
     PyObject *fail_after_exc;

@@ -55,6 +55,12 @@ def _bench_pure_python_and_dispatch():
     assert fib_iter(120) > 0
     assert ack_small(3, 5) == 253
 
+    # Tight integer arithmetic (both small ints and refcount-1 compact heap ints)
+    iacc = 1000
+    for i in range(1, 20000):
+        iacc = (iacc + i * 3) - (i >> 1)
+    assert iacc > 0
+
     # N-body-like float loop + generator pipeline
     xs = [float(i) * 0.01 for i in range(400)]
     ys = [math.sin(x) for x in xs]
@@ -77,6 +83,7 @@ def _bench_json_unicode_and_zlib():
             "note": 'line1\nline2\t"quoted"\\escaped' if (i % 11 == 0) else f"clean_ascii_payload_{i:06d}",
             "label": f"日本語_{i}" if (i % 19 == 0) else f"label_{i:04d}",
             "flags": i & 15,
+            "coords": [round(i * 0.1234567, 6), round(-i * 0.987654, 6), 1.0, 0.0, float(i) * 1e-4],
         }
         parts = ["v1", rec.key, fields["name"], fields["path"], fields["note"]]
         rev = hashlib.blake2b("|".join(parts).encode("utf-8"), digest_size=32).hexdigest()
@@ -100,6 +107,10 @@ def _bench_json_unicode_and_zlib():
         blob = s_utf8.encode("utf-8")
         comp = zlib.compress(blob, level=3)
         raw = zlib.decompress(comp)
+        comp6 = zlib.compress(blob, level=6)
+        assert zlib.decompress(comp6) == blob
+        raw_d = zlib.compress(blob, level=6, wbits=-15)
+        assert zlib.decompress(raw_d, -15) == blob
         gz = gzip.compress(blob, compresslevel=3)
         assert gzip.decompress(gz) == blob
         decoded = raw.decode("utf-8")
@@ -112,7 +123,7 @@ def _bench_json_unicode_and_zlib():
         parsed2 = json.loads(decoded)
         assert len(parsed2) == 600
 
-    # Pure ASCII + mixed UTF-8 decode across aligned & unaligned slices
+    # Pure ASCII + mixed UTF-8 decode + fastsearch find/count + float parse/repr
     ascii_buf = (b"abcdefghijklmnopqrstuvwxyz0123456789_:/.-=" * 4000)
     mv = memoryview(ascii_buf)
     for off in range(0, 16, 3):
@@ -120,6 +131,17 @@ def _bench_json_unicode_and_zlib():
         assert len(s) == len(ascii_buf) - off
         s2 = bytes(mv[off:off + 4096]).decode("ascii")
         assert len(s2) == 4096
+
+    mixed_utf8 = ("{\"path\":\"/assets/characters/hero/mesh_01.glb\",\"label\":\"日本語テキスト\"}\n" * 600).encode("utf-8")
+    for _ in range(15):
+        ms = mixed_utf8.decode("utf-8")
+        assert ms.count("mesh_01") == 600 and ms.find("label") > 0 and ms.count('"') > 0
+    assert ascii_buf.count(b"0123456789") == 4000 and ascii_buf.find(b"XYZ") == -1
+
+    fstrs = [f"{(i - 500) * 0.1372915:.7f}" for i in range(1000)] + [f"{i * 1.23456789e-7:.12e}" for i in range(1, 300)]
+    fvals = [float(fs) for fs in fstrs]
+    freprs = [repr(v) for v in fvals]
+    assert len(freprs) == len(fstrs)
 
 
 def _bench_graph_and_spatial():

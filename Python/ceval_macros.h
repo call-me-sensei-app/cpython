@@ -421,6 +421,76 @@ do { \
     } \
 } while (0)
 
+#ifndef Py_GIL_DISABLED
+#define _BINARY_OP_REUSE_COMPACT_INT(left, right, ival, absval, fallback_fn, result) \
+    do { \
+        size_t _new_tag = TAG_FROM_SIGN_AND_SIZE(((ival) < 0) ? -1 : 1, 1); \
+        if (Py_REFCNT(left) == 1) { \
+            ((PyLongObject *)(left))->long_value.lv_tag = _new_tag; \
+            ((PyLongObject *)(left))->long_value.ob_digit[0] = (digit)(absval); \
+            _Py_DECREF_SPECIALIZED((right), (destructor)PyObject_Free); \
+            (result) = (left); \
+        } \
+        else if (Py_REFCNT(right) == 1) { \
+            ((PyLongObject *)(right))->long_value.lv_tag = _new_tag; \
+            ((PyLongObject *)(right))->long_value.ob_digit[0] = (digit)(absval); \
+            _Py_DECREF_NO_DEALLOC((left)); \
+            (result) = (right); \
+        } \
+        else { \
+            (result) = (fallback_fn)((PyLongObject *)(left), (PyLongObject *)(right)); \
+            _Py_DECREF_NO_DEALLOC((left)); \
+            _Py_DECREF_NO_DEALLOC((right)); \
+        } \
+    } while (0)
+#else
+#define _BINARY_OP_REUSE_COMPACT_INT(left, right, ival, absval, fallback_fn, result) \
+    do { \
+        (result) = (fallback_fn)((PyLongObject *)(left), (PyLongObject *)(right)); \
+        _Py_DECREF_SPECIALIZED((right), (destructor)PyObject_Free); \
+        _Py_DECREF_SPECIALIZED((left), (destructor)PyObject_Free); \
+    } while (0)
+#endif
+
+#define _BINARY_OP_COMPACT_INT_IMPL(left, right, ival_expr, fallback_fn, result) \
+do { \
+    if (_PyLong_BothAreCompact((PyLongObject *)(left), (PyLongObject *)(right))) { \
+        int64_t _lv = (int64_t)_PyLong_CompactValue((PyLongObject *)(left)); \
+        int64_t _rv = (int64_t)_PyLong_CompactValue((PyLongObject *)(right)); \
+        int64_t _ival = (ival_expr); \
+        if (_PY_IS_SMALL_INT(_ival)) { \
+            (result) = (PyObject *)&_PyLong_SMALL_INTS[_PY_NSMALLNEGINTS + _ival]; \
+            _Py_DECREF_SPECIALIZED((right), (destructor)PyObject_Free); \
+            _Py_DECREF_SPECIALIZED((left), (destructor)PyObject_Free); \
+        } \
+        else { \
+            uint64_t _absval = (_ival < 0) ? (uint64_t)(-_ival) : (uint64_t)_ival; \
+            if (_absval < (uint64_t)PyLong_BASE) { \
+                _BINARY_OP_REUSE_COMPACT_INT((left), (right), _ival, _absval, fallback_fn, (result)); \
+            } \
+            else { \
+                (result) = (fallback_fn)((PyLongObject *)(left), (PyLongObject *)(right)); \
+                _Py_DECREF_SPECIALIZED((right), (destructor)PyObject_Free); \
+                _Py_DECREF_SPECIALIZED((left), (destructor)PyObject_Free); \
+            } \
+        } \
+    } \
+    else { \
+        (result) = (fallback_fn)((PyLongObject *)(left), (PyLongObject *)(right)); \
+        _Py_DECREF_SPECIALIZED((right), (destructor)PyObject_Free); \
+        _Py_DECREF_SPECIALIZED((left), (destructor)PyObject_Free); \
+    } \
+} while (0)
+
+#define BINARY_OP_ADD_INT_FAST(left, right, result) \
+    _BINARY_OP_COMPACT_INT_IMPL((left), (right), _lv + _rv, _PyLong_Add, (result))
+
+#define BINARY_OP_SUBTRACT_INT_FAST(left, right, result) \
+    _BINARY_OP_COMPACT_INT_IMPL((left), (right), _lv - _rv, _PyLong_Subtract, (result))
+
+#define BINARY_OP_MULTIPLY_INT_FAST(left, right, result) \
+    _BINARY_OP_COMPACT_INT_IMPL((left), (right), _lv * _rv, _PyLong_Multiply, (result))
+
 // If a trace function sets a new f_lineno and
 // *then* raises, we use the destination when searching
 // for an exception handler, displaying the traceback, and so on

@@ -60,7 +60,7 @@ ZLIB_RUNTIME_VERSION_TUPLE = _zlib_runtime_version_tuple()
 #
 # To simplify the skip condition, make the assumption that s390x always has an
 # accelerator, and nothing else has it.
-HW_ACCELERATED = is_s390x
+HW_ACCELERATED = is_s390x or hasattr(zlib, "_LIBDEFLATE_VERSION")
 
 
 class VersionTestCase(unittest.TestCase):

@@ -207,9 +207,7 @@
             // _BINARY_OP_ADD_INT
             {
                 STAT_INC(BINARY_OP, hit);
-                res = _PyLong_Add((PyLongObject *)left, (PyLongObject *)right);
-                _Py_DECREF_SPECIALIZED(right, (destructor)PyObject_Free);
-                _Py_DECREF_SPECIALIZED(left, (destructor)PyObject_Free);
+                BINARY_OP_ADD_INT_FAST(left, right, res);
                 if (res == NULL) JUMP_TO_LABEL(pop_2_error);
             }
             stack_pointer[-2] = res;
@@ -355,9 +353,7 @@
             // _BINARY_OP_MULTIPLY_INT
             {
                 STAT_INC(BINARY_OP, hit);
-                res = _PyLong_Multiply((PyLongObject *)left, (PyLongObject *)right);
-                _Py_DECREF_SPECIALIZED(right, (destructor)PyObject_Free);
-                _Py_DECREF_SPECIALIZED(left, (destructor)PyObject_Free);
+                BINARY_OP_MULTIPLY_INT_FAST(left, right, res);
                 if (res == NULL) JUMP_TO_LABEL(pop_2_error);
             }
             stack_pointer[-2] = res;
@@ -421,9 +417,7 @@
             // _BINARY_OP_SUBTRACT_INT
             {
                 STAT_INC(BINARY_OP, hit);
-                res = _PyLong_Subtract((PyLongObject *)left, (PyLongObject *)right);
-                _Py_DECREF_SPECIALIZED(right, (destructor)PyObject_Free);
-                _Py_DECREF_SPECIALIZED(left, (destructor)PyObject_Free);
+                BINARY_OP_SUBTRACT_INT_FAST(left, right, res);
                 if (res == NULL) JUMP_TO_LABEL(pop_2_error);
             }
             stack_pointer[-2] = res;

@@ -1700,6 +1700,472 @@ exit:
 #define RESET_CAPTURE_GROUP() \
     do { state->lastmark = state->lastindex = -1; } while (0)
 
+#if SIZEOF_SRE_CHAR == 1
+
+static inline const unsigned char *
+sre_simd_find_first_last_u8(const unsigned char *p, const unsigned char *end,
+                            unsigned char c0, unsigned char c1, Py_ssize_t off1)
+{
+    const unsigned char *limit = end - off1;
+#if defined(SRE_SIMD_NEON)
+    const uint8x16_t vc0 = vdupq_n_u8(c0);
+    const uint8x16_t vc1 = vdupq_n_u8(c1);
+    while (p + 16 <= limit) {
+        uint8x16_t v0 = vld1q_u8(p);
+        uint8x16_t v1 = vld1q_u8(p + off1);
+        uint8x16_t hit = vandq_u8(vceqq_u8(v0, vc0), vceqq_u8(v1, vc1));
+        if (vmaxvq_u8(hit) != 0) {
+            uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(hit), 4);
+            uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
+            return p + (__builtin_ctzll(mask) >> 2);
+        }
+        p += 16;
+    }
+#elif defined(SRE_SIMD_SSE2)
+    const __m128i vc0 = _mm_set1_epi8((char)c0);
+    const __m128i vc1 = _mm_set1_epi8((char)c1);
+    while (p + 16 <= limit) {
+        __m128i v0 = _mm_loadu_si128((const __m128i *)p);
+        __m128i v1 = _mm_loadu_si128((const __m128i *)(p + off1));
+        __m128i hit = _mm_and_si128(_mm_cmpeq_epi8(v0, vc0), _mm_cmpeq_epi8(v1, vc1));
+        int mask = _mm_movemask_epi8(hit);
+        if (mask != 0) {
+#  ifdef _MSC_VER
+            unsigned long idx;
+            _BitScanForward(&idx, (unsigned long)mask);
+            return p + (Py_ssize_t)idx;
+#  else
+            return p + __builtin_ctz((unsigned int)mask);
+#  endif
+        }
+        p += 16;
+    }
+#endif
+    while (p < limit) {
+        const unsigned char *f = (const unsigned char *)memchr(p, c0, (size_t)(limit - p));
+        if (f == NULL) {
+            return NULL;
+        }
+        if (f[off1] == c1) {
+            return f;
+        }
+        p = f + 1;
+    }
+    return NULL;
+}
+
+static inline const unsigned char *
+sre_simd_find_bitmap_u8(const unsigned char *p, const unsigned char *limit,
+                        const uint8_t bmp[32])
+{
+#if defined(SRE_SIMD_NEON)
+    static const uint8_t bit_lut_arr[16] = {
+        1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0
+    };
+    uint8x16x2_t tbl;
+    tbl.val[0] = vld1q_u8(bmp);
+    tbl.val[1] = vld1q_u8(bmp + 16);
+    const uint8x16_t v_bit_lut = vld1q_u8(bit_lut_arr);
+    const uint8x16_t v_7 = vdupq_n_u8(7);
+    while (p + 32 <= limit) {
+        uint8x16_t v0 = vld1q_u8(p);
+        uint8x16_t v1 = vld1q_u8(p + 16);
+        uint8x16_t h0 = vtstq_u8(vqtbl2q_u8(tbl, vshrq_n_u8(v0, 3)),
+                                 vqtbl1q_u8(v_bit_lut, vandq_u8(v0, v_7)));
+        uint8x16_t h1 = vtstq_u8(vqtbl2q_u8(tbl, vshrq_n_u8(v1, 3)),
+                                 vqtbl1q_u8(v_bit_lut, vandq_u8(v1, v_7)));
+        if (vmaxvq_u8(vorrq_u8(h0, h1)) != 0) {
+            if (vmaxvq_u8(h0) != 0) {
+                uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(h0), 4);
+                uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
+                return p + (__builtin_ctzll(mask) >> 2);
+            }
+            uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(h1), 4);
+            uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
+            return p + 16 + (__builtin_ctzll(mask) >> 2);
+        }
+        p += 32;
+    }
+    while (p + 16 <= limit) {
+        uint8x16_t v = vld1q_u8(p);
+        uint8x16_t hit = vtstq_u8(vqtbl2q_u8(tbl, vshrq_n_u8(v, 3)),
+                                  vqtbl1q_u8(v_bit_lut, vandq_u8(v, v_7)));
+        if (vmaxvq_u8(hit) != 0) {
+            uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(hit), 4);
+            uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
+            return p + (__builtin_ctzll(mask) >> 2);
+        }
+        p += 16;
+    }
+#endif
+    while (p < limit) {
+        unsigned char c = *p;
+        if (bmp[c >> 3] & (1u << (c & 7))) {
+            return p;
+        }
+        p++;
+    }
+    return NULL;
+}
+
+static inline const unsigned char *
+sre_simd_find_teddy2_u8(const unsigned char *p, const unsigned char *limit,
+                        const unsigned char *real_end,
+                        const uint8_t lo0[16], const uint8_t hi0[16],
+                        const uint8_t lo1[16], const uint8_t hi1[16])
+{
+    /* limit <= real_end - 1 so p[0] and p[1] are always in-bounds for p < limit. */
+#if defined(SRE_SIMD_NEON)
+    const uint8x16_t v_lo0 = vld1q_u8(lo0);
+    const uint8x16_t v_hi0 = vld1q_u8(hi0);
+    const uint8x16_t v_lo1 = vld1q_u8(lo1);
+    const uint8x16_t v_hi1 = vld1q_u8(hi1);
+    const uint8x16_t v_0f = vdupq_n_u8(0x0f);
+    if (p + 32 <= real_end && p + 16 <= limit) {
+        uint8x16_t cur = vld1q_u8(p);
+        while (p + 32 <= real_end && p + 16 <= limit) {
+            uint8x16_t nxt = vld1q_u8(p + 16);
+            uint8x16_t v1 = vextq_u8(cur, nxt, 1);
+            uint8x16_t m0 = vandq_u8(vqtbl1q_u8(v_lo0, vandq_u8(cur, v_0f)),
+                                     vqtbl1q_u8(v_hi0, vshrq_n_u8(cur, 4)));
+            uint8x16_t m1 = vandq_u8(vqtbl1q_u8(v_lo1, vandq_u8(v1, v_0f)),
+                                     vqtbl1q_u8(v_hi1, vshrq_n_u8(v1, 4)));
+            uint8x16_t cand = vandq_u8(m0, m1);
+            if (vmaxvq_u8(cand) != 0) {
+                uint8x16_t hit = vtstq_u8(cand, cand);
+                uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(hit), 4);
+                uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
+                return p + (__builtin_ctzll(mask) >> 2);
+            }
+            cur = nxt;
+            p += 16;
+        }
+    }
+    while (p + 16 <= limit && p + 17 <= real_end) {
+        uint8x16_t v0 = vld1q_u8(p);
+        uint8x16_t v1 = vld1q_u8(p + 1);
+        uint8x16_t m0 = vandq_u8(vqtbl1q_u8(v_lo0, vandq_u8(v0, v_0f)),
+                                 vqtbl1q_u8(v_hi0, vshrq_n_u8(v0, 4)));
+        uint8x16_t m1 = vandq_u8(vqtbl1q_u8(v_lo1, vandq_u8(v1, v_0f)),
+                                 vqtbl1q_u8(v_hi1, vshrq_n_u8(v1, 4)));
+        uint8x16_t cand = vandq_u8(m0, m1);
+        if (vmaxvq_u8(cand) != 0) {
+            uint8x16_t hit = vtstq_u8(cand, cand);
+            uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(hit), 4);
+            uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
+            return p + (__builtin_ctzll(mask) >> 2);
+        }
+        p += 16;
+    }
+#elif defined(SRE_SIMD_SSSE3)
+    const __m128i v_lo0 = _mm_loadu_si128((const __m128i *)lo0);
+    const __m128i v_hi0 = _mm_loadu_si128((const __m128i *)hi0);
+    const __m128i v_lo1 = _mm_loadu_si128((const __m128i *)lo1);
+    const __m128i v_hi1 = _mm_loadu_si128((const __m128i *)hi1);
+    const __m128i v_0f = _mm_set1_epi8(0x0f);
+    const __m128i v_zero = _mm_setzero_si128();
+    while (p + 16 <= limit && p + 17 <= real_end) {
+        __m128i v0 = _mm_loadu_si128((const __m128i *)p);
+        __m128i v1 = _mm_loadu_si128((const __m128i *)(p + 1));
+        __m128i m0 = _mm_and_si128(
+            _mm_shuffle_epi8(v_lo0, _mm_and_si128(v0, v_0f)),
+            _mm_shuffle_epi8(v_hi0, _mm_and_si128(_mm_srli_epi16(v0, 4), v_0f)));
+        __m128i m1 = _mm_and_si128(
+            _mm_shuffle_epi8(v_lo1, _mm_and_si128(v1, v_0f)),
+            _mm_shuffle_epi8(v_hi1, _mm_and_si128(_mm_srli_epi16(v1, 4), v_0f)));
+        __m128i cand = _mm_and_si128(m0, m1);
+        int zero_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(cand, v_zero));
+        int hit_mask = (~zero_mask) & 0xFFFF;
+        if (hit_mask != 0) {
+#  ifdef _MSC_VER
+            unsigned long idx;
+            _BitScanForward(&idx, (unsigned long)hit_mask);
+            return p + (Py_ssize_t)idx;
+#  else
+            return p + __builtin_ctz((unsigned int)hit_mask);
+#  endif
+        }
+        p += 16;
+    }
+#endif
+    while (p < limit) {
+        unsigned char c0 = p[0];
+        unsigned char c1 = p[1];
+        if (lo0[c0 & 0x0f] & hi0[c0 >> 4] & lo1[c1 & 0x0f] & hi1[c1 >> 4]) {
+            return p;
+        }
+        p++;
+    }
+    return NULL;
+}
+
+typedef enum {
+    SRE_PF_NONE = 0,
+    SRE_PF_IMPOSSIBLE = 1,
+    SRE_PF_BYTE1 = 2,
+    SRE_PF_BITMAP = 3,
+    SRE_PF_TEDDY2 = 4,
+} SrePrefilterKind;
+
+static inline int
+sre_is_ascii_word_u8(unsigned char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+
+static inline const SRE_CODE *
+sre_skip_zerowidth_ops(const SRE_CODE *p, int *saw_word_boundary)
+{
+    for (int steps = 0; steps < 16; steps++) {
+        if (p[0] == SRE_OP_AT) {
+            if (saw_word_boundary != NULL &&
+                (p[1] == SRE_AT_BOUNDARY || p[1] == SRE_AT_UNI_BOUNDARY ||
+                 p[1] == SRE_AT_LOC_BOUNDARY))
+            {
+                *saw_word_boundary = 1;
+            }
+            p += 2;
+        }
+        else if (p[0] == SRE_OP_MARK) {
+            p += 2;
+        }
+        else {
+            break;
+        }
+    }
+    return p;
+}
+
+static inline int
+sre_add_literal_bytes(SRE_CODE op, SRE_CODE ch, unsigned char out[2])
+{
+    if (op == SRE_OP_LITERAL) {
+        if (ch >= 256) {
+            return 0; /* impossible in 1-byte string */
+        }
+        out[0] = (unsigned char)ch;
+        return 1;
+    }
+    if (op == SRE_OP_LITERAL_IGNORE || op == SRE_OP_LITERAL_UNI_IGNORE) {
+        if (ch >= 128) {
+            return -1; /* bail out for non-ASCII case folding */
+        }
+        unsigned char lo = (unsigned char)sre_lower_ascii(ch);
+        out[0] = lo;
+        if (lo >= 'a' && lo <= 'z') {
+            out[1] = (unsigned char)(lo - ('a' - 'A'));
+            return 2;
+        }
+        return 1;
+    }
+    return -1;
+}
+
+static int
+sre_build_prefilter_1byte(SRE_STATE *state, const SRE_CODE *pattern,
+                          Py_ssize_t min_len)
+{
+    if (min_len < 1) {
+        state->pf1_kind = SRE_PF_NONE;
+        state->pf1_state = -1;
+        return 0;
+    }
+    int saw_wb = 0;
+    const SRE_CODE *p = sre_skip_zerowidth_ops(pattern, &saw_wb);
+    memset(state->pf1_bmp, 0, sizeof(state->pf1_bmp));
+    memset(state->pf1_lo0, 0, sizeof(state->pf1_lo0));
+    memset(state->pf1_hi0, 0, sizeof(state->pf1_hi0));
+    memset(state->pf1_lo1, 0, sizeof(state->pf1_lo1));
+    memset(state->pf1_hi1, 0, sizeof(state->pf1_hi1));
+    state->pf1_needs_wb = 0;
+
+    int all_have_pair = (min_len >= 2);
+    int pair_bucket = 0;
+    int any_possible = 0;
+
+    if (p[0] == SRE_OP_LITERAL || p[0] == SRE_OP_LITERAL_IGNORE ||
+        p[0] == SRE_OP_LITERAL_UNI_IGNORE)
+    {
+        unsigned char b0[2];
+        int n0 = sre_add_literal_bytes(p[0], p[1], b0);
+        if (n0 < 0) {
+            state->pf1_kind = SRE_PF_NONE;
+            state->pf1_state = -1;
+            return 0;
+        }
+        if (n0 == 0) {
+            state->pf1_kind = SRE_PF_IMPOSSIBLE;
+            state->pf1_state = 1;
+            return 1;
+        }
+        any_possible = 1;
+        for (int i = 0; i < n0; i++) {
+            state->pf1_bmp[b0[i] >> 3] |= (uint8_t)(1u << (b0[i] & 7));
+        }
+        if (all_have_pair) {
+            const SRE_CODE *p2 = sre_skip_zerowidth_ops(p + 2, NULL);
+            unsigned char b1[2];
+            int n1 = sre_add_literal_bytes(p2[0], p2[1], b1);
+            if (n1 > 0) {
+                uint8_t mask = 1u;
+                for (int i = 0; i < n0; i++) {
+                    state->pf1_lo0[b0[i] & 0x0f] |= mask;
+                    state->pf1_hi0[b0[i] >> 4] |= mask;
+                }
+                for (int j = 0; j < n1; j++) {
+                    state->pf1_lo1[b1[j] & 0x0f] |= mask;
+                    state->pf1_hi1[b1[j] >> 4] |= mask;
+                }
+                pair_bucket = 1;
+            }
+            else if (n1 == 0) {
+                state->pf1_kind = SRE_PF_IMPOSSIBLE;
+                state->pf1_state = 1;
+                return 1;
+            }
+            else {
+                all_have_pair = 0;
+            }
+        }
+    }
+    else if (p[0] == SRE_OP_IN) {
+        all_have_pair = 0;
+        for (SRE_CODE ch = 0; ch < 256; ch++) {
+            if (SRE(charset)(state, p + 2, ch)) {
+                state->pf1_bmp[ch >> 3] |= (uint8_t)(1u << (ch & 7));
+                any_possible = 1;
+            }
+        }
+    }
+    else if (p[0] == SRE_OP_BRANCH) {
+        const SRE_CODE *b = p + 1;
+        int nbranches = 0;
+        for (; b[0]; b += b[0]) {
+            if (++nbranches > 32) {
+                state->pf1_kind = SRE_PF_NONE;
+                state->pf1_state = -1;
+                return 0;
+            }
+            const SRE_CODE *c = sre_skip_zerowidth_ops(b + 1, NULL);
+            if (c[0] == SRE_OP_LITERAL || c[0] == SRE_OP_LITERAL_IGNORE ||
+                c[0] == SRE_OP_LITERAL_UNI_IGNORE)
+            {
+                unsigned char b0[2];
+                int n0 = sre_add_literal_bytes(c[0], c[1], b0);
+                if (n0 < 0) {
+                    state->pf1_kind = SRE_PF_NONE;
+                    state->pf1_state = -1;
+                    return 0;
+                }
+                if (n0 == 0) {
+                    continue; /* branch cannot match 1-byte string */
+                }
+                any_possible = 1;
+                for (int i = 0; i < n0; i++) {
+                    state->pf1_bmp[b0[i] >> 3] |= (uint8_t)(1u << (b0[i] & 7));
+                }
+                if (all_have_pair) {
+                    const SRE_CODE *c2 = sre_skip_zerowidth_ops(c + 2, NULL);
+                    unsigned char b1[2];
+                    int n1 = sre_add_literal_bytes(c2[0], c2[1], b1);
+                    if (n1 > 0) {
+                        uint8_t mask = (uint8_t)(1u << (pair_bucket & 7));
+                        pair_bucket++;
+                        for (int i = 0; i < n0; i++) {
+                            state->pf1_lo0[b0[i] & 0x0f] |= mask;
+                            state->pf1_hi0[b0[i] >> 4] |= mask;
+                        }
+                        for (int j = 0; j < n1; j++) {
+                            state->pf1_lo1[b1[j] & 0x0f] |= mask;
+                            state->pf1_hi1[b1[j] >> 4] |= mask;
+                        }
+                    }
+                    else if (n1 == 0) {
+                        /* this branch cannot match 1-byte string */
+                        continue;
+                    }
+                    else {
+                        all_have_pair = 0;
+                    }
+                }
+            }
+            else if (c[0] == SRE_OP_IN) {
+                all_have_pair = 0;
+                for (SRE_CODE ch = 0; ch < 256; ch++) {
+                    if (SRE(charset)(state, c + 2, ch)) {
+                        state->pf1_bmp[ch >> 3] |= (uint8_t)(1u << (ch & 7));
+                        any_possible = 1;
+                    }
+                }
+            }
+            else {
+                state->pf1_kind = SRE_PF_NONE;
+                state->pf1_state = -1;
+                return 0;
+            }
+        }
+    }
+    else {
+        state->pf1_kind = SRE_PF_NONE;
+        state->pf1_state = -1;
+        return 0;
+    }
+
+    if (!any_possible) {
+        state->pf1_kind = SRE_PF_IMPOSSIBLE;
+        state->pf1_state = 1;
+        return 1;
+    }
+
+    int count = 0;
+    unsigned char single = 0;
+    int all_ascii_word = 1;
+    for (int i = 0; i < 32; i++) {
+        if (state->pf1_bmp[i]) {
+            for (int bit = 0; bit < 8; bit++) {
+                if (state->pf1_bmp[i] & (1u << bit)) {
+                    unsigned char ch = (unsigned char)((i << 3) | bit);
+                    single = ch;
+                    count++;
+                    if (!sre_is_ascii_word_u8(ch)) {
+                        all_ascii_word = 0;
+                    }
+                }
+            }
+        }
+    }
+    if (count == 0) {
+        state->pf1_kind = SRE_PF_IMPOSSIBLE;
+        state->pf1_state = 1;
+        return 1;
+    }
+    if (saw_wb && all_ascii_word) {
+        state->pf1_needs_wb = 1;
+    }
+    if (all_have_pair && pair_bucket >= 1 && pair_bucket <= 16) {
+        state->pf1_kind = SRE_PF_TEDDY2;
+        state->pf1_state = 1;
+        return 1;
+    }
+    if (count == 1) {
+        state->pf1_kind = SRE_PF_BYTE1;
+        state->pf1_byte0 = single;
+        state->pf1_state = 1;
+        return 1;
+    }
+    if (count <= 200) {
+        state->pf1_kind = SRE_PF_BITMAP;
+        state->pf1_state = 1;
+        return 1;
+    }
+    state->pf1_kind = SRE_PF_NONE;
+    state->pf1_state = -1;
+    return 0;
+}
+
+#endif /* SIZEOF_SRE_CHAR == 1 */
+
 LOCAL(Py_ssize_t)
 SRE(search)(SRE_STATE* state, SRE_CODE* pattern)
 {
@@ -1708,10 +2174,13 @@ SRE(search)(SRE_STATE* state, SRE_CODE* pattern)
     Py_ssize_t status = 0;
     Py_ssize_t prefix_len = 0;
     Py_ssize_t prefix_skip = 0;
+    Py_ssize_t min_len = 0;
     SRE_CODE* prefix = NULL;
     SRE_CODE* charset = NULL;
     SRE_CODE* overlap = NULL;
     int flags = 0;
+    (void)min_len;
+    (void)overlap;
     INIT_TRACE(state);
 
     if (ptr > end)
@@ -1722,6 +2191,7 @@ SRE(search)(SRE_STATE* state, SRE_CODE* pattern)
         /* <INFO> <1=skip> <2=flags> <3=min> <4=max> <5=prefix info>  */
 
         flags = pattern[2];
+        min_len = (Py_ssize_t)pattern[3];
 
         if (pattern[3] && (uintptr_t)(end - ptr) < pattern[3]) {
             TRACE(("reject (got %tu chars, need %zu)\n",
@@ -1765,10 +2235,17 @@ SRE(search)(SRE_STATE* state, SRE_CODE* pattern)
         end = (SRE_CHAR *)state->end;
         state->must_advance = 0;
         while (ptr < end) {
+#if SIZEOF_SRE_CHAR == 1
+            const SRE_CHAR *found = (const SRE_CHAR *)memchr(ptr, c, (size_t)(end - ptr));
+            if (found == NULL)
+                return 0;
+            ptr = (SRE_CHAR *)found;
+#else
             while (*ptr != c) {
                 if (++ptr >= end)
                     return 0;
             }
+#endif
             TRACE(("|%p|%p|SEARCH LITERAL\n", pattern, ptr));
             state->start = ptr;
             state->ptr = ptr + prefix_skip;
@@ -1796,6 +2273,40 @@ SRE(search)(SRE_STATE* state, SRE_CODE* pattern)
             if ((SRE_CODE)(SRE_CHAR) prefix[i] != prefix[i])
                 return 0; /* literal can't match: doesn't fit in char width */
 #endif
+#if SIZEOF_SRE_CHAR == 1
+        {
+            unsigned char c0 = (unsigned char)prefix[0];
+            unsigned char c_last = (unsigned char)prefix[prefix_len - 1];
+            Py_ssize_t off_last = prefix_len - 1;
+            state->must_advance = 0;
+            while (ptr + prefix_len <= end) {
+                const unsigned char *found = sre_simd_find_first_last_u8(
+                    ptr, end, c0, c_last, off_last);
+                if (found == NULL) {
+                    return 0;
+                }
+                Py_ssize_t j = 1;
+                for (; j < off_last; j++) {
+                    if (found[j] != (unsigned char)prefix[j]) {
+                        break;
+                    }
+                }
+                if (j == off_last) {
+                    TRACE(("|%p|%p|SEARCH SCAN\n", pattern, found));
+                    state->start = (SRE_CHAR *)found;
+                    state->ptr = (SRE_CHAR *)(found + prefix_skip);
+                    if (flags & SRE_INFO_LITERAL)
+                        return 1;
+                    status = SRE(match)(state, pattern + 2*prefix_skip, 0);
+                    if (status != 0)
+                        return status;
+                    RESET_CAPTURE_GROUP();
+                }
+                ptr = (SRE_CHAR *)found + 1;
+            }
+            return 0;
+        }
+#else
         while (ptr < end) {
             SRE_CHAR c = (SRE_CHAR) prefix[0];
             while (*ptr++ != c) {
@@ -1832,12 +2343,65 @@ SRE(search)(SRE_STATE* state, SRE_CODE* pattern)
             } while (i != 0);
         }
         return 0;
+#endif
     }
 
     if (charset) {
         /* pattern starts with a character from a known set */
         end = (SRE_CHAR *)state->end;
         state->must_advance = 0;
+#if SIZEOF_SRE_CHAR == 1
+        if (end - ptr >= 16) {
+            const uint8_t *bmp_ptr = NULL;
+            uint8_t bmp_buf[32];
+            int count = -1;
+            unsigned char single = 0;
+#if PY_LITTLE_ENDIAN
+            if (charset[0] == SRE_OP_CHARSET &&
+                charset[1 + 256/SRE_CODE_BITS] == SRE_OP_FAILURE)
+            {
+                /* Fast zero-copy path: SRE_OP_CHARSET is already a 32-byte LE bitmap. */
+                bmp_ptr = (const uint8_t *)(charset + 1);
+            }
+            else
+#endif
+            if (end - ptr >= 64) {
+                memset(bmp_buf, 0, sizeof(bmp_buf));
+                count = 0;
+                for (SRE_CODE ch = 0; ch < 256; ch++) {
+                    if (SRE(charset)(state, charset, ch)) {
+                        bmp_buf[ch >> 3] |= (uint8_t)(1u << (ch & 7));
+                        single = (unsigned char)ch;
+                        count++;
+                    }
+                }
+                if (count == 0) {
+                    return 0;
+                }
+                bmp_ptr = bmp_buf;
+            }
+            if (bmp_ptr != NULL) {
+                for (;;) {
+                    const unsigned char *found = (count == 1)
+                        ? (const unsigned char *)memchr(ptr, single, (size_t)(end - ptr))
+                        : sre_simd_find_bitmap_u8(ptr, end, bmp_ptr);
+                    if (found == NULL) {
+                        return 0;
+                    }
+                    ptr = (SRE_CHAR *)found;
+                    TRACE(("|%p|%p|SEARCH CHARSET\n", pattern, ptr));
+                    state->start = ptr;
+                    state->ptr = ptr;
+                    status = SRE(match)(state, pattern, 0);
+                    if (status != 0)
+                        break;
+                    ptr++;
+                    RESET_CAPTURE_GROUP();
+                }
+                return status;
+            }
+        }
+#endif
         for (;;) {
             while (ptr < end && !SRE(charset)(state, charset, *ptr))
                 ptr++;
@@ -1855,17 +2419,81 @@ SRE(search)(SRE_STATE* state, SRE_CODE* pattern)
     } else {
         /* general case */
         assert(ptr <= end);
+        if (pattern[0] == SRE_OP_AT &&
+            (pattern[1] == SRE_AT_BEGINNING ||
+             pattern[1] == SRE_AT_BEGINNING_STRING))
+        {
+            TRACE(("|%p|%p|SEARCH\n", pattern, ptr));
+            state->start = state->ptr = ptr;
+            status = SRE(match)(state, pattern, 1);
+            state->must_advance = 0;
+            if (status == 0) {
+                state->start = state->ptr = ptr = end;
+                return 0;
+            }
+            return status;
+        }
+#if SIZEOF_SRE_CHAR == 1
+        {
+            const SRE_CHAR *real_end = (const SRE_CHAR *)state->end;
+            if (min_len >= 1 && (state->pf1_state == 1 ||
+                (state->pf1_state == 0 && real_end - ptr >= 16 &&
+                 sre_build_prefilter_1byte(state, pattern, min_len))))
+            {
+                if (state->pf1_kind == SRE_PF_IMPOSSIBLE) {
+                    return 0;
+                }
+                const unsigned char *limit = real_end - (min_len - 1);
+                const SRE_CHAR *orig_start = ptr;
+                const SRE_CHAR *beg = (const SRE_CHAR *)state->beginning;
+                while (ptr < limit) {
+                    const unsigned char *found = NULL;
+                    if (state->pf1_kind == SRE_PF_TEDDY2) {
+                        found = sre_simd_find_teddy2_u8(
+                            ptr, limit, real_end,
+                            state->pf1_lo0, state->pf1_hi0,
+                            state->pf1_lo1, state->pf1_hi1);
+                    }
+                    else if (state->pf1_kind == SRE_PF_BYTE1) {
+                        found = (const unsigned char *)memchr(
+                            ptr, state->pf1_byte0, (size_t)(limit - ptr));
+                    }
+                    else {
+                        found = sre_simd_find_bitmap_u8(ptr, limit, state->pf1_bmp);
+                    }
+                    if (found == NULL) {
+                        return 0;
+                    }
+                    ptr = (SRE_CHAR *)found;
+                    if (state->pf1_needs_wb && ptr > beg &&
+                        sre_is_ascii_word_u8(ptr[-1]))
+                    {
+                        state->must_advance = 0;
+                        ptr++;
+                        continue;
+                    }
+                    int is_first = (ptr == orig_start);
+                    if (!is_first) {
+                        RESET_CAPTURE_GROUP();
+                        state->must_advance = 0;
+                    }
+                    TRACE(("|%p|%p|SEARCH PREFILTER\n", pattern, ptr));
+                    state->start = state->ptr = ptr;
+                    status = SRE(match)(state, pattern, is_first);
+                    if (status != 0) {
+                        return status;
+                    }
+                    state->must_advance = 0;
+                    ptr++;
+                }
+                return 0;
+            }
+        }
+#endif
         TRACE(("|%p|%p|SEARCH\n", pattern, ptr));
         state->start = state->ptr = ptr;
         status = SRE(match)(state, pattern, 1);
         state->must_advance = 0;
-        if (status == 0 && pattern[0] == SRE_OP_AT &&
-            (pattern[1] == SRE_AT_BEGINNING ||
-             pattern[1] == SRE_AT_BEGINNING_STRING))
-        {
-            state->start = state->ptr = ptr = end;
-            return 0;
-        }
         while (status == 0 && ptr < end) {
             ptr++;
             RESET_CAPTURE_GROUP();

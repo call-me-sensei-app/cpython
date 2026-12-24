@@ -16,6 +16,14 @@
 
 #include <stddef.h>
 
+#if defined(__aarch64__) && PY_LITTLE_ENDIAN && (defined(__GNUC__) || defined(__clang__))
+#  include <arm_neon.h>
+#  define STRINGLIB_SIMD_NEON 1
+#elif defined(__SSE2__) || (defined(_MSC_VER) && defined(_M_X64))
+#  include <emmintrin.h>
+#  define STRINGLIB_SIMD_SSE2 1
+#endif
+
 /*[clinic input]
 class bytes "PyBytesObject *" "&PyBytes_Type"
 [clinic start generated code]*/

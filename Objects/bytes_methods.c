@@ -2,6 +2,14 @@
 #include "pycore_abstract.h"   // _PyIndex_Check()
 #include "pycore_bytes_methods.h"
 
+#if defined(__aarch64__) && PY_LITTLE_ENDIAN && (defined(__GNUC__) || defined(__clang__))
+#  include <arm_neon.h>
+#  define STRINGLIB_SIMD_NEON 1
+#elif defined(__SSE2__) || (defined(_MSC_VER) && defined(_M_X64))
+#  include <emmintrin.h>
+#  define STRINGLIB_SIMD_SSE2 1
+#endif
+
 PyDoc_STRVAR_shared(_Py_isspace__doc__,
 "B.isspace() -> bool\n\
 \n\

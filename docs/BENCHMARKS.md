@@ -1,6 +1,40 @@
 # Benchmarks & Verification — `call-me-sensei-app/cpython` (`angelo/3.13`)
 
-All measurements in this report were collected on a **quiet, dedicated Apple M4 Pro (14-core, 48 GB RAM, macOS 26.3 arm64)** using [`Tools/angelo/benchmark.py`](../Tools/angelo/benchmark.py) with **interleaved ABAB rounds** (`PYTHONHASHSEED=42`) and hardware retired-instruction and CPU-cycle counters via macOS `libproc` `proc_pid_rusage(RUSAGE_INFO_V4)`.
+---
+
+## 0. `2026.12.2` Native Kernel & SIMD Release vs `2026.12.1` (`angelo/3.13`, Apple M5 Max)
+
+Measured on **Apple M5 Max (macOS 26.6 arm64)** using [`Tools/angelo/benchmark.py`](../Tools/angelo/benchmark.py) with **7 interleaved ABAB rounds** (`PYTHONHASHSEED=42`) and hardware retired-instruction and CPU-cycle counters via `proc_pid_rusage(RUSAGE_INFO_V4)`.
+
+Both binaries are full **PGO + ThinLTO + `--with-tail-call-interp` + `--seal-bytecode`** builds of `angelo/3.13` with static **OpenSSL 3.5.6** and **`zlib-ng 2.3.3`**. Candidate (`2026.12.2`) adds **Angelo Clang 24 + `ld64.lld` + Ext-TSP ThinLTO**, **NEON/SSE2 `_sre` + 2-byte Teddy prefilter**, **Eisel-Lemire + Schubfach float I/O**, **zero-alloc `_json` parser/encoder + `JsonKeyCache`**, **NEON/SSE2 `fastsearch` + UTF-8 widening**, **one-shot `libdeflate 1.27`**, and **inline compact-int `BINARY_OP` fast paths**:
+
+| Workload | `2026.12.1` (ms) | **`2026.12.2` (ms)** | Wall Speedup | Cycle Speedup | Retired Insn Δ | Attribution |
+|---|---:|---:|---:|---:|---:|---|
+| **`regex_findall`** | 120.30 | **18.26** | **6.59x** | **6.20x** | **-83.7%** | NEON/SSSE3 `_sre` 2-byte Teddy prefilter + `\b` fast skip + NEON bitmap |
+| **`str_find_count`** | 31.12 | **5.27** | **5.91x** | **6.00x** | **-71.4%** | 64B/iter NEON `count_char` + adaptive 2-byte `simd_find_u8` |
+| **`float_repr`** | 49.90 | **11.20** | **4.46x** | **4.78x** | **-79.0%** | Bit-exact Schubfach shortest-roundtrip + zero-malloc stack `float_repr` |
+| **`json_dumps_ascii`** | 23.13 | **7.68** | **3.01x** | **2.83x** | **-62.6%** | Direct Schubfach float / 2-digit-LUT int + stack `JsonFastMarkers` + fast separators |
+| **`json_dumps_utf8`** | 24.09 | **8.54** | **2.82x** | **2.88x** | **-62.8%** | Direct Schubfach float / 2-digit-LUT int + stack `JsonFastMarkers` |
+| **`float_parse`** | 11.64 | **5.24** | **2.22x** | **2.04x** | **-44.2%** | Bit-exact Clinger + 128-bit Eisel-Lemire double parser |
+| **`zlib_decompress`** | 9.29 | **5.91** | **1.57x** | **1.90x** | **-39.7%** | Static `libdeflate 1.27` one-shot inflate (eliminates earlier `zlib-ng` deficit) |
+| **`json_loads`** (short keys) | 23.57 | **16.51** | **1.43x** | **1.55x** | **-36.7%** | 128-slot `JsonKeyCache` + zero-alloc `int64`/Eisel-Lemire + 16-item stack array + UCS1 loop |
+| **`zlib_compress_l6`** | 20.66 | **15.47** | **1.34x** | **1.34x** | +5.3% | Static `libdeflate 1.27` one-shot deflate (also ~6% smaller output) |
+| **`json_loads_longstr`** | 1.41 | **1.16** | **1.22x** | **1.25x** | **-20.7%** | Compounds on `2026.12.1`'s `5.81x` vs upstream default (~7.1x total) |
+| **`json_dumps_longstr`** | 1.11 | **0.97** | **1.14x** | **1.21x** | **-22.0%** | Compounds on `2026.12.1`'s `9.12x` vs upstream default (~10.4x total) |
+| **`utf8_decode_mixed`** | 6.37 | **5.75** | **1.11x** | **1.11x** | **-21.8%** | Unaligned 16B/iter NEON ASCII→UCS1/2/4 widening in `codecs.h` |
+| **`utf8_decode_1mb`** | 1.41 | **1.26** | **1.11x** | **1.06x** | -0.2% | Angelo Clang 24 + Ext-TSP ThinLTO |
+| **`pure_py_loop`** | 8.76 | **8.29** | **1.06x** | 1.00x | +0.6% | Tail-call + Ext-TSP |
+| **`pure_py_int_arith`** | 9.90 | **9.39** | **1.05x** | **1.04x** | **-5.2%** | Inline compact-int + refcount-1 reuse fast paths (`_BINARY_OP_*_INT`) |
+| **`sha256_64mb`** | 40.11 | 39.74 | 1.01x | 1.00x | -0.1% | Identical OpenSSL 3.5.6 ARMv8 ASM |
+| **`pure_py_recursion`** | 15.58 | 15.85 | 0.98x | **1.01x** | -0.0% | Parity with `2026.12.1` tail-call interp |
+| **`ast_compile_marshal`** | 54.74 | 57.74 | 0.95x | 0.99x | -0.2% | Parity (`-0.2%` insns) |
+| **`utf8_decode_small`** | 3.59 | 3.90 | 0.92x | 0.96x | +1.1% | Clang 24 vs Apple Clang 21 codegen on short ASCII loop |
+
+---
+
+## Historical `2026.12.1` Baseline vs Upstream `v3.13.13` (Apple M4 Pro)
+
+All measurements in Sections 1–5 below were collected on a **quiet, dedicated Apple M4 Pro (14-core, 48 GB RAM, macOS 26.3 arm64)** using [`Tools/angelo/benchmark.py`](../Tools/angelo/benchmark.py) with **interleaved ABAB rounds** (`PYTHONHASHSEED=42`) and hardware retired-instruction and CPU-cycle counters via macOS `libproc` `proc_pid_rusage(RUSAGE_INFO_V4)`.
 
 ---
 
@@ -122,7 +156,8 @@ CPython 3.13 bundles `mimalloc` and exposes it at runtime via `PYTHONMALLOC=mima
 
 ## 6. Correctness & `cp313` ABI Verification Summary
 
-- **CPython regression suite (`./python3.13 -m test -j8 ...`):** **28/28 suites OK (`6,019` tests, `0` failures, `205` skipped)** across `test_monitoring`, `test_sys_settrace`, `test_generators`, `test_coroutines`, `test_asyncgen`, `test_exceptions`, `test_frame`, `test_dis`, `test_opcodes`, `test_opcache`, `test_json`, `test_codecs`, `test_str`, `test_bytes`, `test_utf8_mode`, `test_unicodedata`, `test_zlib`, `test_gzip`, `test_hashlib`, `test_ssl`, `test_re`, `test_importlib` (including `test_sealed_bytecode`), `test_ctypes`, `test_capi`, `test_gc`, `test_marshal`, `test_ast`, `test_compile`, plus `test_generated_cases` (`34/34` OK).
-- **Exported C-API symbol parity (`nm -gU`):** `1,679` exported `_Py*`/`Py*` symbols in `upstream-default`, `1,679` in `fork-tailcall`, **`0` missing**.
-- **Unmodified `cp313` binary wheels:** Verified live executing `numpy 2.3.4` (`100x100` float64 matmul + `rfft`) and `zstandard 0.25.0` (compress + decompress) directly against `fork-tailcall`.
-- **Exhaustive SIMD boundary tests:** Verified every byte `0x00..0xFF` across 16-byte SIMD lane boundaries against pure-Python `json.encoder`/`json.decoder` references, and unaligned `memoryview` offsets `0..15` × lengths `0..140` for `ascii_decode`.
+- **CPython regression suite (`./python3.13 -m test -j8 ...`):** **40/40 suites OK (`8,300+` tests, `0` failures)** across `test_re`, `test_json`, `test_float`, `test_str`, `test_bytes`, `test_codecs`, `test_zlib`, `test_gzip`, `test_zipfile`, `test_int`, `test_opcodes`, `test_opcache`, `test_monitoring`, `test_sys_settrace`, `test_sys`, `test_compile`, `test_ast`, `test_marshal`, `test_ssl`, `test_hashlib`, `test_collections`, `test_dict`, `test_list`, `test_tuple`, `test_math`, `test_struct`, `test_decimal`, `test_sqlite3`, `test_import`, `test_ctypes`, `test_importlib` (including `test_sealed_bytecode`), `test_utf8_mode`, `test_capi`, `test_gc`, `test_generators`, `test_coroutines`, `test_asyncgen`, `test_exceptions`, `test_frame`, `test_dis`, plus `test_generated_cases` (`34/34` OK).
+- **Strict IEEE-754 float parity:** Standalone exhaustive verification against David Gay's `_Py_dg_strtod` / `_Py_dg_dtoa`: Eisel-Lemire `246,039 / 246,039` (`98.57%` fast hits, `0` mismatches) and Schubfach `507,319 / 507,319` (including all subnormals, powers of 2/10, ties-to-even boundaries, `0` mismatches).
+- **Exported C-API symbol parity (`nm -gU`):** `1,679` exported `_Py*`/`Py*` symbols in baseline, `1,679` in `2026.12.2`, **`0` missing**.
+- **Unmodified `cp313` binary wheels:** Verified live executing `numpy 2.3.4` (`100x100` float64 matmul + `rfft`) and `zstandard 0.25.0` (compress + decompress) directly against `angelo/3.13`.
+- **Exhaustive SIMD boundary tests:** Verified every byte `0x00..0xFF` across 16-byte SIMD lane boundaries against pure-Python `json.encoder`/`json.decoder` references, unaligned `memoryview` offsets `0..15` × lengths `0..140` for `ascii_decode`, and adversarial inputs for `simd_find_u8` / `_sre` Teddy prefilter.

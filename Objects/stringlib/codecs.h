@@ -32,13 +32,75 @@ STRINGLIB(utf8_decode)(const char **inptr, const char *end,
         ch = (unsigned char)*s;
 
         if (ch < 0x80) {
-            /* Fast path for runs of ASCII characters. Given that common UTF-8
-               input will consist of an overwhelming majority of ASCII
-               characters, we try to optimize for this case by checking
-               as many characters as a C 'size_t' can contain.
-               First, check if we can do an aligned read, as most CPUs have
-               a penalty for unaligned reads.
-            */
+            /* Fast path for runs of ASCII characters. */
+#if defined(STRINGLIB_SIMD_NEON)
+            if (end - s >= 16) {
+                const char *_s = s;
+                STRINGLIB_CHAR *_p = p;
+                while (_s + 16 <= end) {
+                    uint8x16_t v = vld1q_u8((const uint8_t *)_s);
+                    if (vmaxvq_u8(v) >= 0x80) {
+                        break;
+                    }
+#if STRINGLIB_SIZEOF_CHAR == 1
+                    vst1q_u8((uint8_t *)_p, v);
+#elif STRINGLIB_SIZEOF_CHAR == 2
+                    uint16x8_t lo16 = vmovl_u8(vget_low_u8(v));
+                    uint16x8_t hi16 = vmovl_high_u8(v);
+                    vst1q_u16((uint16_t *)_p, lo16);
+                    vst1q_u16((uint16_t *)_p + 8, hi16);
+#elif STRINGLIB_SIZEOF_CHAR == 4
+                    uint16x8_t lo16 = vmovl_u8(vget_low_u8(v));
+                    uint16x8_t hi16 = vmovl_high_u8(v);
+                    vst1q_u32((uint32_t *)_p, vmovl_u16(vget_low_u16(lo16)));
+                    vst1q_u32((uint32_t *)_p + 4, vmovl_high_u16(lo16));
+                    vst1q_u32((uint32_t *)_p + 8, vmovl_u16(vget_low_u16(hi16)));
+                    vst1q_u32((uint32_t *)_p + 12, vmovl_high_u16(hi16));
+#endif
+                    _s += 16;
+                    _p += 16;
+                }
+                s = _s;
+                p = _p;
+                if (s == end)
+                    break;
+                ch = (unsigned char)*s;
+            }
+#elif defined(STRINGLIB_SIMD_SSE2)
+            if (end - s >= 16) {
+                const char *_s = s;
+                STRINGLIB_CHAR *_p = p;
+#if STRINGLIB_SIZEOF_CHAR != 1
+                const __m128i zero = _mm_setzero_si128();
+#endif
+                while (_s + 16 <= end) {
+                    __m128i v = _mm_loadu_si128((const __m128i *)_s);
+                    if (_mm_movemask_epi8(v) != 0) {
+                        break;
+                    }
+#if STRINGLIB_SIZEOF_CHAR == 1
+                    _mm_storeu_si128((__m128i *)_p, v);
+#elif STRINGLIB_SIZEOF_CHAR == 2
+                    _mm_storeu_si128((__m128i *)_p, _mm_unpacklo_epi8(v, zero));
+                    _mm_storeu_si128((__m128i *)(_p + 8), _mm_unpackhi_epi8(v, zero));
+#elif STRINGLIB_SIZEOF_CHAR == 4
+                    __m128i lo16 = _mm_unpacklo_epi8(v, zero);
+                    __m128i hi16 = _mm_unpackhi_epi8(v, zero);
+                    _mm_storeu_si128((__m128i *)_p, _mm_unpacklo_epi16(lo16, zero));
+                    _mm_storeu_si128((__m128i *)(_p + 4), _mm_unpackhi_epi16(lo16, zero));
+                    _mm_storeu_si128((__m128i *)(_p + 8), _mm_unpacklo_epi16(hi16, zero));
+                    _mm_storeu_si128((__m128i *)(_p + 12), _mm_unpackhi_epi16(hi16, zero));
+#endif
+                    _s += 16;
+                    _p += 16;
+                }
+                s = _s;
+                p = _p;
+                if (s == end)
+                    break;
+                ch = (unsigned char)*s;
+            }
+#endif
             if (_Py_IS_ALIGNED(s, ALIGNOF_SIZE_T)) {
                 /* Help register allocation */
                 const char *_s = s;

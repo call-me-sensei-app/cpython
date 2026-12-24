@@ -49,6 +49,21 @@ static const char copyright[] =
 
 #include <ctype.h>                   // tolower(), toupper(), isalnum()
 
+#if (defined(__ARM_NEON) || defined(__aarch64__)) && PY_LITTLE_ENDIAN && (defined(__GNUC__) || defined(__clang__))
+#  include <arm_neon.h>
+#  define SRE_SIMD_NEON 1
+#elif defined(__SSE2__) || (defined(_MSC_VER) && defined(_M_X64))
+#  include <emmintrin.h>
+#  ifdef __SSSE3__
+#    include <tmmintrin.h>
+#    define SRE_SIMD_SSSE3 1
+#  endif
+#  ifdef _MSC_VER
+#    include <intrin.h>
+#  endif
+#  define SRE_SIMD_SSE2 1
+#endif
+
 #define SRE_CODE_BITS (8 * sizeof(SRE_CODE))
 
 // On macOS, use the wide character ctype API using btowc()

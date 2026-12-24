@@ -61,9 +61,13 @@ OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
 #  include <arm_neon.h>
 #  define UNICODE_SIMD_NEON64 1
+#  if PY_LITTLE_ENDIAN
+#    define STRINGLIB_SIMD_NEON 1
+#  endif
 #elif defined(__SSE2__) || (defined(_MSC_VER) && defined(_M_X64))
 #  include <emmintrin.h>
 #  define UNICODE_SIMD_SSE2 1
+#  define STRINGLIB_SIMD_SSE2 1
 #endif
 
 #include "stringlib/eq.h"         // unicode_eq()

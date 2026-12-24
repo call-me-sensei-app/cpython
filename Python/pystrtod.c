@@ -2,6 +2,7 @@
 
 #include <Python.h>
 #include "pycore_dtoa.h"          // _Py_dg_strtod()
+#include "pycore_eisel_lemire.h"  // _py_el_strtod_ascii(), _py_schubfach_format_repr()
 #include "pycore_pymath.h"        // _PY_SHORT_FLOAT_REPR
 
 #include <locale.h>               // localeconv()
@@ -99,6 +100,12 @@ _PyOS_ascii_strtod(const char *nptr, char **endptr)
     /* Set errno to zero, so that we can distinguish zero results
        and underflows */
     errno = 0;
+
+#ifdef _PY_HAVE_FAST_FLOAT
+    if (_py_el_strtod_ascii(nptr, endptr, &result)) {
+        return result;
+    }
+#endif
 
     _Py_SET_53BIT_PRECISION_START;
     result = _Py_dg_strtod(nptr, endptr);
@@ -979,6 +986,26 @@ format_float_short(double d, char format_code,
     int decpt_as_int, sign, exp_len, exp = 0, use_exp = 0;
     Py_ssize_t decpt, digits_len, vdigits_start, vdigits_end;
     _Py_SET_53BIT_PRECISION_HEADER;
+
+#ifdef _PY_HAVE_FAST_FLOAT
+    if (format_code == 'r' && !always_add_sign && !use_alt_formatting &&
+        add_dot_0_if_integer && !no_negative_zero &&
+        float_strings == lc_float_strings && Py_IS_FINITE(d))
+    {
+        char sbuf[32];
+        int len = _py_schubfach_format_repr(d, sbuf);
+        buf = (char *)PyMem_Malloc((size_t)len + 1);
+        if (buf == NULL) {
+            PyErr_NoMemory();
+            return NULL;
+        }
+        memcpy(buf, sbuf, (size_t)len + 1);
+        if (type) {
+            *type = Py_DTST_FINITE;
+        }
+        return buf;
+    }
+#endif
 
     /* _Py_dg_dtoa returns a digit string (no decimal point or exponent).
        Must be matched by a call to _Py_dg_freedtoa. */

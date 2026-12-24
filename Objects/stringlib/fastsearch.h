@@ -733,8 +733,50 @@ static inline Py_ssize_t
 STRINGLIB(count_char)(const STRINGLIB_CHAR *s, Py_ssize_t n,
                       const STRINGLIB_CHAR p0, Py_ssize_t maxcount)
 {
-    Py_ssize_t i, count = 0;
-    for (i = 0; i < n; i++) {
+    Py_ssize_t i = 0, count = 0;
+#if STRINGLIB_SIZEOF_CHAR == 1 && defined(STRINGLIB_SIMD_NEON)
+    if (n >= 32 && maxcount >= n) {
+        const uint8_t *u = (const uint8_t *)s;
+        const uint8x16_t vch = vdupq_n_u8((uint8_t)p0);
+        while (i + 64 <= n) {
+            uint8x16_t acc0 = vdupq_n_u8(0);
+            uint8x16_t acc1 = vdupq_n_u8(0);
+            Py_ssize_t chunk_end = i + 64 * 63;
+            if (chunk_end > n) {
+                chunk_end = n - ((n - i) & 63);
+            }
+            while (i < chunk_end) {
+                acc0 = vsubq_u8(acc0, vceqq_u8(vld1q_u8(u + i), vch));
+                acc1 = vsubq_u8(acc1, vceqq_u8(vld1q_u8(u + i + 16), vch));
+                acc0 = vsubq_u8(acc0, vceqq_u8(vld1q_u8(u + i + 32), vch));
+                acc1 = vsubq_u8(acc1, vceqq_u8(vld1q_u8(u + i + 48), vch));
+                i += 64;
+            }
+            count += (Py_ssize_t)vaddlvq_u8(acc0) + (Py_ssize_t)vaddlvq_u8(acc1);
+        }
+        while (i + 16 <= n) {
+            uint8x16_t eq = vceqq_u8(vld1q_u8(u + i), vch);
+            count += (Py_ssize_t)vaddlvq_u8(vsubq_u8(vdupq_n_u8(0), eq));
+            i += 16;
+        }
+    }
+#elif STRINGLIB_SIZEOF_CHAR == 1 && defined(STRINGLIB_SIMD_SSE2)
+    if (n >= 32 && maxcount >= n) {
+        const uint8_t *u = (const uint8_t *)s;
+        const __m128i vch = _mm_set1_epi8((char)p0);
+        while (i + 16 <= n) {
+            int mask = _mm_movemask_epi8(
+                _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(u + i)), vch));
+#  ifdef _MSC_VER
+            count += __popcnt((unsigned int)mask);
+#  else
+            count += __builtin_popcount((unsigned int)mask);
+#  endif
+            i += 16;
+        }
+    }
+#endif
+    for (; i < n; i++) {
         if (s[i] == p0) {
             count++;
             if (count == maxcount) {
@@ -744,6 +786,138 @@ STRINGLIB(count_char)(const STRINGLIB_CHAR *s, Py_ssize_t n,
     }
     return count;
 }
+
+#if STRINGLIB_SIZEOF_CHAR == 1 && (defined(STRINGLIB_SIMD_NEON) || defined(STRINGLIB_SIMD_SSE2))
+static Py_ssize_t
+STRINGLIB(simd_find_u8)(const STRINGLIB_CHAR *s, Py_ssize_t n,
+                        const STRINGLIB_CHAR *p, Py_ssize_t m,
+                        Py_ssize_t maxcount, int mode)
+{
+    const uint8_t *hs = (const uint8_t *)s;
+    const uint8_t *nd = (const uint8_t *)p;
+    const Py_ssize_t w = n - m;
+    const Py_ssize_t mlast = m - 1;
+    Py_ssize_t i = 0;
+    Py_ssize_t count = 0;
+    Py_ssize_t false_pos = 0;
+
+#if defined(STRINGLIB_SIMD_NEON)
+    const uint8x16_t vfirst = vdupq_n_u8(nd[0]);
+    const uint8x16_t vlast = vdupq_n_u8(nd[mlast]);
+    while (i + 15 <= w) {
+        uint8x16_t h0 = vld1q_u8(hs + i);
+        uint8x16_t h1 = vld1q_u8(hs + i + mlast);
+        uint8x16_t hit = vandq_u8(vceqq_u8(h0, vfirst), vceqq_u8(h1, vlast));
+        uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(hit), 4);
+        uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
+        if (mask == 0) {
+            i += 16;
+            continue;
+        }
+        Py_ssize_t matched_pos = -1;
+        while (mask != 0) {
+            Py_ssize_t k = (Py_ssize_t)(__builtin_ctzll(mask) >> 2);
+            if (m == 2 || memcmp(hs + i + k + 1, nd + 1, (size_t)(m - 2)) == 0) {
+                if (mode != FAST_COUNT) {
+                    return i + k;
+                }
+                count++;
+                if (count == maxcount) {
+                    return maxcount;
+                }
+                matched_pos = i + k;
+                break;
+            }
+            false_pos++;
+            mask &= ~(0xFULL << (k * 4));
+        }
+        if (matched_pos >= 0) {
+            i = matched_pos + m;
+            continue;
+        }
+        if (false_pos > 64 && w - i > 2000) {
+            if (mode == FAST_SEARCH) {
+                Py_ssize_t res = STRINGLIB(_two_way_find)(s + i + 16, n - (i + 16), p, m);
+                return res == -1 ? -1 : res + i + 16;
+            }
+            else {
+                return count + STRINGLIB(_two_way_count)(s + i + 16, n - (i + 16), p, m,
+                                                         maxcount - count);
+            }
+        }
+        i += 16;
+    }
+#elif defined(STRINGLIB_SIMD_SSE2)
+    const __m128i vfirst = _mm_set1_epi8((char)nd[0]);
+    const __m128i vlast = _mm_set1_epi8((char)nd[mlast]);
+    while (i + 15 <= w) {
+        __m128i h0 = _mm_loadu_si128((const __m128i *)(hs + i));
+        __m128i h1 = _mm_loadu_si128((const __m128i *)(hs + i + mlast));
+        int mask = _mm_movemask_epi8(
+            _mm_and_si128(_mm_cmpeq_epi8(h0, vfirst), _mm_cmpeq_epi8(h1, vlast)));
+        if (mask == 0) {
+            i += 16;
+            continue;
+        }
+        Py_ssize_t matched_pos = -1;
+        unsigned int umask = (unsigned int)mask;
+        while (umask != 0) {
+#  ifdef _MSC_VER
+            unsigned long idx;
+            _BitScanForward(&idx, umask);
+            Py_ssize_t k = (Py_ssize_t)idx;
+#  else
+            Py_ssize_t k = (Py_ssize_t)__builtin_ctz(umask);
+#  endif
+            if (m == 2 || memcmp(hs + i + k + 1, nd + 1, (size_t)(m - 2)) == 0) {
+                if (mode != FAST_COUNT) {
+                    return i + k;
+                }
+                count++;
+                if (count == maxcount) {
+                    return maxcount;
+                }
+                matched_pos = i + k;
+                break;
+            }
+            false_pos++;
+            umask &= umask - 1U;
+        }
+        if (matched_pos >= 0) {
+            i = matched_pos + m;
+            continue;
+        }
+        if (false_pos > 64 && w - i > 2000) {
+            if (mode == FAST_SEARCH) {
+                Py_ssize_t res = STRINGLIB(_two_way_find)(s + i + 16, n - (i + 16), p, m);
+                return res == -1 ? -1 : res + i + 16;
+            }
+            else {
+                return count + STRINGLIB(_two_way_count)(s + i + 16, n - (i + 16), p, m,
+                                                         maxcount - count);
+            }
+        }
+        i += 16;
+    }
+#endif
+
+    for (; i <= w; i++) {
+        if (hs[i] == nd[0] && hs[i + mlast] == nd[mlast] &&
+            (m == 2 || memcmp(hs + i + 1, nd + 1, (size_t)(m - 2)) == 0))
+        {
+            if (mode != FAST_COUNT) {
+                return i;
+            }
+            count++;
+            if (count == maxcount) {
+                return maxcount;
+            }
+            i += mlast;
+        }
+    }
+    return mode == FAST_COUNT ? count : -1;
+}
+#endif
 
 
 Py_LOCAL_INLINE(Py_ssize_t)
@@ -771,6 +945,11 @@ FASTSEARCH(const STRINGLIB_CHAR* s, Py_ssize_t n,
     }
 
     if (mode != FAST_RSEARCH) {
+#if STRINGLIB_SIZEOF_CHAR == 1 && (defined(STRINGLIB_SIMD_NEON) || defined(STRINGLIB_SIMD_SSE2))
+        if (n - m >= 32) {
+            return STRINGLIB(simd_find_u8)(s, n, p, m, maxcount, mode);
+        }
+#endif
         if (n < 2500 || (m < 100 && n < 30000) || m < 6) {
             return STRINGLIB(default_find)(s, n, p, m, maxcount, mode);
         }
