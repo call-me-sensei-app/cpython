@@ -309,9 +309,65 @@ Return a copy of B with all ASCII characters converted to lowercase.");
 void
 _Py_bytes_lower(char *result, const char *cptr, Py_ssize_t len)
 {
-    Py_ssize_t i;
-
-    for (i = 0; i < len; i++) {
+    Py_ssize_t i = 0;
+#if defined(STRINGLIB_SIMD_NEON)
+    if (len >= 16) {
+        const uint8_t *src = (const uint8_t *)cptr;
+        uint8_t *dst = (uint8_t *)result;
+        const uint8x16_t vA = vdupq_n_u8('A');
+        const uint8x16_t v25 = vdupq_n_u8(25);
+        const uint8x16_t v32 = vdupq_n_u8(0x20);
+        while (len - i >= 64) {
+            uint8x16_t v0 = vld1q_u8(src + i);
+            uint8x16_t v1 = vld1q_u8(src + i + 16);
+            uint8x16_t v2 = vld1q_u8(src + i + 32);
+            uint8x16_t v3 = vld1q_u8(src + i + 48);
+            uint8x16_t m0 = vcleq_u8(vsubq_u8(v0, vA), v25);
+            uint8x16_t m1 = vcleq_u8(vsubq_u8(v1, vA), v25);
+            uint8x16_t m2 = vcleq_u8(vsubq_u8(v2, vA), v25);
+            uint8x16_t m3 = vcleq_u8(vsubq_u8(v3, vA), v25);
+            vst1q_u8(dst + i, vorrq_u8(v0, vandq_u8(m0, v32)));
+            vst1q_u8(dst + i + 16, vorrq_u8(v1, vandq_u8(m1, v32)));
+            vst1q_u8(dst + i + 32, vorrq_u8(v2, vandq_u8(m2, v32)));
+            vst1q_u8(dst + i + 48, vorrq_u8(v3, vandq_u8(m3, v32)));
+            i += 64;
+        }
+        while (len - i >= 16) {
+            uint8x16_t v = vld1q_u8(src + i);
+            uint8x16_t m = vcleq_u8(vsubq_u8(v, vA), v25);
+            vst1q_u8(dst + i, vorrq_u8(v, vandq_u8(m, v32)));
+            i += 16;
+        }
+    }
+#elif defined(STRINGLIB_SIMD_SSE2)
+    if (len >= 16) {
+        const __m128i v_bias = _mm_set1_epi8((char)(0x80 - 'A'));
+        const __m128i v_lim = _mm_set1_epi8((char)-102); /* -128 + 26 */
+        const __m128i v32 = _mm_set1_epi8(0x20);
+        while (len - i >= 64) {
+            __m128i v0 = _mm_loadu_si128((const __m128i *)(cptr + i));
+            __m128i v1 = _mm_loadu_si128((const __m128i *)(cptr + i + 16));
+            __m128i v2 = _mm_loadu_si128((const __m128i *)(cptr + i + 32));
+            __m128i v3 = _mm_loadu_si128((const __m128i *)(cptr + i + 48));
+            __m128i m0 = _mm_cmpgt_epi8(v_lim, _mm_add_epi8(v0, v_bias));
+            __m128i m1 = _mm_cmpgt_epi8(v_lim, _mm_add_epi8(v1, v_bias));
+            __m128i m2 = _mm_cmpgt_epi8(v_lim, _mm_add_epi8(v2, v_bias));
+            __m128i m3 = _mm_cmpgt_epi8(v_lim, _mm_add_epi8(v3, v_bias));
+            _mm_storeu_si128((__m128i *)(result + i), _mm_or_si128(v0, _mm_and_si128(m0, v32)));
+            _mm_storeu_si128((__m128i *)(result + i + 16), _mm_or_si128(v1, _mm_and_si128(m1, v32)));
+            _mm_storeu_si128((__m128i *)(result + i + 32), _mm_or_si128(v2, _mm_and_si128(m2, v32)));
+            _mm_storeu_si128((__m128i *)(result + i + 48), _mm_or_si128(v3, _mm_and_si128(m3, v32)));
+            i += 64;
+        }
+        while (len - i >= 16) {
+            __m128i v = _mm_loadu_si128((const __m128i *)(cptr + i));
+            __m128i m = _mm_cmpgt_epi8(v_lim, _mm_add_epi8(v, v_bias));
+            _mm_storeu_si128((__m128i *)(result + i), _mm_or_si128(v, _mm_and_si128(m, v32)));
+            i += 16;
+        }
+    }
+#endif
+    for (; i < len; i++) {
         result[i] = Py_TOLOWER((unsigned char) cptr[i]);
     }
 }
@@ -325,9 +381,65 @@ Return a copy of B with all ASCII characters converted to uppercase.");
 void
 _Py_bytes_upper(char *result, const char *cptr, Py_ssize_t len)
 {
-    Py_ssize_t i;
-
-    for (i = 0; i < len; i++) {
+    Py_ssize_t i = 0;
+#if defined(STRINGLIB_SIMD_NEON)
+    if (len >= 16) {
+        const uint8_t *src = (const uint8_t *)cptr;
+        uint8_t *dst = (uint8_t *)result;
+        const uint8x16_t va = vdupq_n_u8('a');
+        const uint8x16_t v25 = vdupq_n_u8(25);
+        const uint8x16_t v32 = vdupq_n_u8(0x20);
+        while (len - i >= 64) {
+            uint8x16_t v0 = vld1q_u8(src + i);
+            uint8x16_t v1 = vld1q_u8(src + i + 16);
+            uint8x16_t v2 = vld1q_u8(src + i + 32);
+            uint8x16_t v3 = vld1q_u8(src + i + 48);
+            uint8x16_t m0 = vcleq_u8(vsubq_u8(v0, va), v25);
+            uint8x16_t m1 = vcleq_u8(vsubq_u8(v1, va), v25);
+            uint8x16_t m2 = vcleq_u8(vsubq_u8(v2, va), v25);
+            uint8x16_t m3 = vcleq_u8(vsubq_u8(v3, va), v25);
+            vst1q_u8(dst + i, veorq_u8(v0, vandq_u8(m0, v32)));
+            vst1q_u8(dst + i + 16, veorq_u8(v1, vandq_u8(m1, v32)));
+            vst1q_u8(dst + i + 32, veorq_u8(v2, vandq_u8(m2, v32)));
+            vst1q_u8(dst + i + 48, veorq_u8(v3, vandq_u8(m3, v32)));
+            i += 64;
+        }
+        while (len - i >= 16) {
+            uint8x16_t v = vld1q_u8(src + i);
+            uint8x16_t m = vcleq_u8(vsubq_u8(v, va), v25);
+            vst1q_u8(dst + i, veorq_u8(v, vandq_u8(m, v32)));
+            i += 16;
+        }
+    }
+#elif defined(STRINGLIB_SIMD_SSE2)
+    if (len >= 16) {
+        const __m128i v_bias = _mm_set1_epi8((char)(0x80 - 'a'));
+        const __m128i v_lim = _mm_set1_epi8((char)-102); /* -128 + 26 */
+        const __m128i v32 = _mm_set1_epi8(0x20);
+        while (len - i >= 64) {
+            __m128i v0 = _mm_loadu_si128((const __m128i *)(cptr + i));
+            __m128i v1 = _mm_loadu_si128((const __m128i *)(cptr + i + 16));
+            __m128i v2 = _mm_loadu_si128((const __m128i *)(cptr + i + 32));
+            __m128i v3 = _mm_loadu_si128((const __m128i *)(cptr + i + 48));
+            __m128i m0 = _mm_cmpgt_epi8(v_lim, _mm_add_epi8(v0, v_bias));
+            __m128i m1 = _mm_cmpgt_epi8(v_lim, _mm_add_epi8(v1, v_bias));
+            __m128i m2 = _mm_cmpgt_epi8(v_lim, _mm_add_epi8(v2, v_bias));
+            __m128i m3 = _mm_cmpgt_epi8(v_lim, _mm_add_epi8(v3, v_bias));
+            _mm_storeu_si128((__m128i *)(result + i), _mm_xor_si128(v0, _mm_and_si128(m0, v32)));
+            _mm_storeu_si128((__m128i *)(result + i + 16), _mm_xor_si128(v1, _mm_and_si128(m1, v32)));
+            _mm_storeu_si128((__m128i *)(result + i + 32), _mm_xor_si128(v2, _mm_and_si128(m2, v32)));
+            _mm_storeu_si128((__m128i *)(result + i + 48), _mm_xor_si128(v3, _mm_and_si128(m3, v32)));
+            i += 64;
+        }
+        while (len - i >= 16) {
+            __m128i v = _mm_loadu_si128((const __m128i *)(cptr + i));
+            __m128i m = _mm_cmpgt_epi8(v_lim, _mm_add_epi8(v, v_bias));
+            _mm_storeu_si128((__m128i *)(result + i), _mm_xor_si128(v, _mm_and_si128(m, v32)));
+            i += 16;
+        }
+    }
+#endif
+    for (; i < len; i++) {
         result[i] = Py_TOUPPER((unsigned char) cptr[i]);
     }
 }

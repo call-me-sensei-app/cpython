@@ -10,6 +10,7 @@
 
 #include "Python.h"
 #include "pycore_ceval.h"           // _Py_EnterRecursiveCall()
+#include "pycore_dict.h"            // SHARED_KEYS_MAX_SIZE, _PyDict_FromItems()
 #include "pycore_eisel_lemire.h"    // _py_el_compute_double(), _py_schubfach_format_repr(), _py_format_int64_ascii()
 #include "pycore_long.h"            // _PyLong_IsCompact(), _PyLong_CompactValue()
 #include "pycore_runtime.h"         // _PyRuntime
@@ -440,6 +441,22 @@ json_skip_ws_ucs1(const Py_UCS1 *data, Py_ssize_t idx, Py_ssize_t end_idx)
     return idx;
 }
 
+static inline Py_ssize_t
+json_skip_ws_ucs2(const Py_UCS2 *data, Py_ssize_t idx, Py_ssize_t end_idx)
+{
+    while (idx <= end_idx) {
+        Py_UCS2 c = data[idx];
+        if (c > ' ') {
+            break;
+        }
+        if (c != ' ' && c != '\n' && c != '\r' && c != '\t') {
+            break;
+        }
+        idx++;
+    }
+    return idx;
+}
+
 static int
 encoder_listencode_obj(PyEncoderObject *s, _PyUnicodeWriter *writer,
                        PyObject *obj, PyObject *newline_indent,
@@ -465,8 +482,205 @@ typedef struct {
     uint64_t hashes[JSON_KEY_CACHE_SIZE];
 } JsonKeyCache;
 
+#define JSON_SHAPE_CACHE_SIZE 8
+#define JSON_SHAPE_MAX_KEYS SHARED_KEYS_MAX_SIZE
+#define JSON_STAGE_INLINE_CAP 64
+
+typedef struct {
+    PyDictKeysObject *keys_obj;
+    PyObject *key_ptrs[JSON_SHAPE_MAX_KEYS];
+    uint64_t sig;
+    uint8_t nkeys;
+    uint8_t has_dup;
+} JsonShapeEntry;
+
+typedef struct {
+    JsonShapeEntry entries[JSON_SHAPE_CACHE_SIZE];
+    uint8_t count;
+    uint8_t next_evict;
+    struct _dictkeysobject *(*new_frozen_split_keys)(
+        PyObject *const *keys, Py_ssize_t n, int *has_dup);
+    PyObject *(*new_from_frozen_split_keys)(
+        struct _dictkeysobject *keys, PyObject *const *values, Py_ssize_t n);
+    void (*keys_decref)(struct _dictkeysobject *keys);
+    /* Shared LIFO staging arena for _parse_object_unicode so recursive frames
+       hold only a single Py_ssize_t base index instead of 480B of arrays. */
+    PyObject **stage_keys;
+    PyObject **stage_vals;
+    Py_ssize_t stage_top;
+    Py_ssize_t stage_cap;
+    PyObject *inline_keys[JSON_STAGE_INLINE_CAP];
+    PyObject *inline_vals[JSON_STAGE_INLINE_CAP];
+} JsonShapeCache;
+
+static inline void
+json_shape_cache_init(JsonShapeCache *scache)
+{
+    scache->count = 0;
+    scache->next_evict = 0;
+    scache->stage_keys = scache->inline_keys;
+    scache->stage_vals = scache->inline_vals;
+    scache->stage_top = 0;
+    scache->stage_cap = JSON_STAGE_INLINE_CAP;
+    /* Guard against loading this extension into a stock 3.13 interpreter whose
+       _PyRuntimeState does not include the appended dict_split_ops field. */
+    if (_PyRuntime.debug_offsets.runtime_state.size >=
+        offsetof(_PyRuntimeState, dict_split_ops) + sizeof(_PyRuntime.dict_split_ops))
+    {
+        scache->new_frozen_split_keys = _PyRuntime.dict_split_ops.new_frozen_split_keys;
+        scache->new_from_frozen_split_keys = _PyRuntime.dict_split_ops.new_from_frozen_split_keys;
+        scache->keys_decref = _PyRuntime.dict_split_ops.keys_decref;
+    }
+    else {
+        scache->new_frozen_split_keys = NULL;
+        scache->new_from_frozen_split_keys = NULL;
+        scache->keys_decref = NULL;
+    }
+}
+
+static inline void
+json_shape_cache_fini(JsonShapeCache *scache)
+{
+    for (uint8_t i = 0; i < scache->count; i++) {
+        if (scache->entries[i].keys_obj != NULL) {
+            scache->keys_decref(scache->entries[i].keys_obj);
+            scache->entries[i].keys_obj = NULL;
+        }
+    }
+    scache->count = 0;
+    if (scache->stage_keys != scache->inline_keys) {
+        PyMem_Free(scache->stage_keys);
+        scache->stage_keys = scache->inline_keys;
+        scache->stage_vals = scache->inline_vals;
+        scache->stage_cap = JSON_STAGE_INLINE_CAP;
+    }
+    scache->stage_top = 0;
+}
+
+static Py_NO_INLINE int
+json_stage_grow(JsonShapeCache *scache)
+{
+    if (scache->stage_cap > PY_SSIZE_T_MAX / 4 / (Py_ssize_t)sizeof(PyObject *)) {
+        return -1;
+    }
+    Py_ssize_t new_cap = scache->stage_cap * 2;
+    /* Allocate keys and vals in one contiguous block: [keys[new_cap], vals[new_cap]]. */
+    PyObject **new_buf = (PyObject **)PyMem_Malloc(
+        (size_t)new_cap * 2U * sizeof(PyObject *));
+    if (new_buf == NULL) {
+        return -1;
+    }
+    PyObject **new_keys = new_buf;
+    PyObject **new_vals = new_buf + new_cap;
+    if (scache->stage_top > 0) {
+        memcpy(new_keys, scache->stage_keys, (size_t)scache->stage_top * sizeof(PyObject *));
+        memcpy(new_vals, scache->stage_vals, (size_t)scache->stage_top * sizeof(PyObject *));
+    }
+    if (scache->stage_keys != scache->inline_keys) {
+        PyMem_Free(scache->stage_keys);
+    }
+    scache->stage_keys = new_keys;
+    scache->stage_vals = new_vals;
+    scache->stage_cap = new_cap;
+    return 0;
+}
+
+/* Build a dict from n (1 <= n <= JSON_SHAPE_MAX_KEYS) memo-canonical key ptrs
+ * and owned value references.  On SUCCESS, consumes/decrefs values[0..n-1].
+ * On FAILURE (NULL return), caller retains ownership of values[0..n-1].
+ */
+static PyObject *
+json_build_object_dict(JsonShapeCache *scache,
+                       PyObject *const *keys,
+                       PyObject **values,
+                       Py_ssize_t n,
+                       uint64_t sig)
+{
+    if (scache->new_frozen_split_keys != NULL &&
+        scache->new_from_frozen_split_keys != NULL &&
+        scache->keys_decref != NULL)
+    {
+        for (uint8_t i = 0; i < scache->count; i++) {
+            JsonShapeEntry *e = &scache->entries[i];
+            if (e->nkeys == (uint8_t)n && e->sig == sig &&
+                memcmp(e->key_ptrs, keys, (size_t)n * sizeof(PyObject *)) == 0)
+            {
+                if (e->has_dup) {
+                    goto combined_fallback;
+                }
+                if (e->keys_obj == NULL) {
+                    int has_dup = 0;
+                    PyDictKeysObject *dk = scache->new_frozen_split_keys(
+                        keys, n, &has_dup);
+                    if (dk == NULL) {
+                        if (has_dup) {
+                            e->has_dup = 1;
+                            goto combined_fallback;
+                        }
+                        if (!PyErr_Occurred()) {
+                            goto combined_fallback;
+                        }
+                        return NULL;
+                    }
+                    e->keys_obj = dk;
+                }
+                /* Steals values[0..n-1] on success; retains on failure. */
+                return scache->new_from_frozen_split_keys(e->keys_obj, values, n);
+            }
+        }
+    }
+
+    /* Cache miss: allocate an exact-presized combined Unicode dict (no
+       intermediate resize) and record this key shape for future hits. */
+    {
+        PyObject *d = _PyDict_FromItems(keys, 1, values, 1, n);
+        if (d == NULL) {
+            return NULL;
+        }
+        if (scache->new_frozen_split_keys != NULL &&
+            scache->new_from_frozen_split_keys != NULL &&
+            scache->keys_decref != NULL)
+        {
+            uint8_t slot;
+            if (scache->count < JSON_SHAPE_CACHE_SIZE) {
+                slot = scache->count++;
+            }
+            else {
+                slot = scache->next_evict;
+                scache->next_evict = (uint8_t)((slot + 1) & (JSON_SHAPE_CACHE_SIZE - 1));
+                if (scache->entries[slot].keys_obj != NULL) {
+                    scache->keys_decref(scache->entries[slot].keys_obj);
+                }
+            }
+            JsonShapeEntry *e = &scache->entries[slot];
+            e->keys_obj = NULL;
+            e->sig = sig;
+            e->nkeys = (uint8_t)n;
+            e->has_dup = (PyDict_GET_SIZE(d) != n) ? 1 : 0;
+            memcpy(e->key_ptrs, keys, (size_t)n * sizeof(PyObject *));
+        }
+        for (Py_ssize_t i = 0; i < n; i++) {
+            Py_DECREF(values[i]);
+        }
+        return d;
+    }
+
+combined_fallback:
+    {
+        PyObject *d = _PyDict_FromItems(keys, 1, values, 1, n);
+        if (d == NULL) {
+            return NULL;
+        }
+        for (Py_ssize_t i = 0; i < n; i++) {
+            Py_DECREF(values[i]);
+        }
+        return d;
+    }
+}
+
 static PyObject *
 scan_once_unicode(PyScannerObject *s, PyObject *memo, JsonKeyCache *kcache,
+                  JsonShapeCache *scache,
                   PyObject *pystr, Py_ssize_t idx, Py_ssize_t *next_idx_ptr);
 
 static PyObject *
@@ -975,6 +1189,17 @@ scanstring_unicode_escaped(PyObject *pystr, Py_ssize_t begin, Py_ssize_t end,
                 }
             }
         }
+        else if (kind == PyUnicode_2BYTE_KIND) {
+            const Py_UCS2 *data = (const Py_UCS2 *)buf;
+            next = json_find_first_special_scan_ucs2(data, end, len, strict);
+            if (next < len) {
+                c = data[next];
+                if (c <= 0x1f && strict) {
+                    raise_errmsg("Invalid control character at", pystr, next);
+                    goto bail;
+                }
+            }
+        }
         else {
             Py_UCS4 d = 0;
             for (next = end; next < len; next++) {
@@ -1322,6 +1547,7 @@ scanner_clear(PyScannerObject *self)
 
 static PyObject *
 _parse_object_unicode(PyScannerObject *s, PyObject *memo, JsonKeyCache *kcache,
+                      JsonShapeCache *scache,
                       PyObject *pystr, Py_ssize_t idx, Py_ssize_t *next_idx_ptr)
 {
     /* Read a JSON object from PyUnicode pystr.
@@ -1338,6 +1564,10 @@ _parse_object_unicode(PyScannerObject *s, PyObject *memo, JsonKeyCache *kcache,
     PyObject *rval = NULL;
     PyObject *key = NULL;
     int has_pairs_hook = (s->object_pairs_hook != Py_None);
+    int use_stack = (!has_pairs_hook && s->object_hook == Py_None);
+    Py_ssize_t stage_base = scache->stage_top;
+    Py_ssize_t stack_n = 0;
+    uint64_t shape_sig = 14695981039346656037ULL;
     Py_ssize_t next_idx;
     Py_ssize_t comma_idx;
 
@@ -1345,12 +1575,68 @@ _parse_object_unicode(PyScannerObject *s, PyObject *memo, JsonKeyCache *kcache,
     kind = PyUnicode_KIND(pystr);
     end_idx = PyUnicode_GET_LENGTH(pystr) - 1;
 
-    if (has_pairs_hook)
-        rval = PyList_New(0);
-    else
-        rval = PyDict_New();
-    if (rval == NULL)
-        return NULL;
+    if (!use_stack) {
+        if (has_pairs_hook)
+            rval = PyList_New(0);
+        else
+            rval = PyDict_New();
+        if (rval == NULL)
+            return NULL;
+    }
+
+#define JSON_STAGE_OR_SET(use_key_expr)                                     \
+    do {                                                                    \
+        PyObject *_uk = (use_key_expr);                                     \
+        if (use_stack && rval == NULL) {                                    \
+            if (stack_n < JSON_SHAPE_MAX_KEYS &&                            \
+                (scache->stage_top < scache->stage_cap ||                   \
+                 json_stage_grow(scache) == 0))                             \
+            {                                                               \
+                Py_ssize_t _slot = scache->stage_top++;                     \
+                scache->stage_keys[_slot] = _uk;                            \
+                scache->stage_vals[_slot] = val;                            \
+                val = NULL;                                                 \
+                shape_sig = (shape_sig ^ ((uintptr_t)_uk >> 4))             \
+                            * 1099511628211ULL;                             \
+                stack_n++;                                                  \
+                Py_CLEAR(key);                                              \
+            }                                                               \
+            else {                                                          \
+                rval = _PyDict_FromItems(scache->stage_keys + stage_base, 1,\
+                                         scache->stage_vals + stage_base, 1,\
+                                         stack_n);                          \
+                if (rval == NULL)                                           \
+                    goto bail;                                              \
+                for (Py_ssize_t _si = 0; _si < stack_n; _si++) {            \
+                    Py_DECREF(scache->stage_vals[stage_base + _si]);        \
+                }                                                           \
+                scache->stage_top = stage_base;                             \
+                stack_n = 0;                                                \
+                if (PyDict_SetItem(rval, _uk, val) < 0)                     \
+                    goto bail;                                              \
+                Py_CLEAR(key);                                              \
+                Py_CLEAR(val);                                              \
+            }                                                               \
+        }                                                                   \
+        else if (has_pairs_hook) {                                          \
+            PyObject *item = PyTuple_Pack(2, _uk, val);                     \
+            if (item == NULL)                                               \
+                goto bail;                                                  \
+            Py_CLEAR(key);                                                  \
+            Py_CLEAR(val);                                                  \
+            if (PyList_Append(rval, item) == -1) {                          \
+                Py_DECREF(item);                                            \
+                goto bail;                                                  \
+            }                                                               \
+            Py_DECREF(item);                                                \
+        }                                                                   \
+        else {                                                              \
+            if (PyDict_SetItem(rval, _uk, val) < 0)                         \
+                goto bail;                                                  \
+            Py_CLEAR(key);                                                  \
+            Py_CLEAR(val);                                                  \
+        }                                                                   \
+    } while (0)
 
     if (kind == PyUnicode_1BYTE_KIND) {
         const Py_UCS1 *data = (const Py_UCS1 *)str;
@@ -1391,6 +1677,7 @@ _parse_object_unicode(PyScannerObject *s, PyObject *memo, JsonKeyCache *kcache,
                     size_t slot = (size_t)((kh ^ (kh >> 17)) & JSON_KEY_CACHE_MASK);
                     PyObject *cand = kcache->keys[slot];
                     if (cand != NULL && kcache->hashes[slot] == kh &&
+                        PyUnicode_KIND(cand) == PyUnicode_1BYTE_KIND &&
                         PyUnicode_GET_LENGTH(cand) == klen &&
                         (klen == 0 || memcmp(PyUnicode_1BYTE_DATA(cand), data + kstart, (size_t)klen) == 0))
                     {
@@ -1428,29 +1715,11 @@ _parse_object_unicode(PyScannerObject *s, PyObject *memo, JsonKeyCache *kcache,
                 }
                 idx = json_skip_ws_ucs1(data, idx + 1, end_idx);
 
-                val = scan_once_unicode(s, memo, kcache, pystr, idx, &next_idx);
+                val = scan_once_unicode(s, memo, kcache, scache, pystr, idx, &next_idx);
                 if (val == NULL)
                     goto bail;
 
-                PyObject *use_key = borrowed_key != NULL ? borrowed_key : key;
-                if (has_pairs_hook) {
-                    PyObject *item = PyTuple_Pack(2, use_key, val);
-                    if (item == NULL)
-                        goto bail;
-                    Py_CLEAR(key);
-                    Py_CLEAR(val);
-                    if (PyList_Append(rval, item) == -1) {
-                        Py_DECREF(item);
-                        goto bail;
-                    }
-                    Py_DECREF(item);
-                }
-                else {
-                    if (PyDict_SetItem(rval, use_key, val) < 0)
-                        goto bail;
-                    Py_CLEAR(key);
-                    Py_CLEAR(val);
-                }
+                JSON_STAGE_OR_SET(borrowed_key != NULL ? borrowed_key : key);
                 idx = json_skip_ws_ucs1(data, next_idx, end_idx);
 
                 if (idx <= end_idx && data[idx] == '}')
@@ -1461,6 +1730,151 @@ _parse_object_unicode(PyScannerObject *s, PyObject *memo, JsonKeyCache *kcache,
                 }
                 comma_idx = idx;
                 idx = json_skip_ws_ucs1(data, idx + 1, end_idx);
+
+                if (idx <= end_idx && data[idx] == '}') {
+                    raise_errmsg("Illegal trailing comma before end of object", pystr, comma_idx);
+                    goto bail;
+                }
+            }
+        }
+        goto obj_done;
+    }
+
+    if (kind == PyUnicode_2BYTE_KIND) {
+        const Py_UCS2 *data = (const Py_UCS2 *)str;
+        idx = json_skip_ws_ucs2(data, idx, end_idx);
+        if (idx > end_idx || data[idx] != '}') {
+            while (1) {
+                PyObject *memokey;
+                PyObject *borrowed_key = NULL;
+
+                if (idx > end_idx || data[idx] != '"') {
+                    raise_errmsg("Expecting property name enclosed in double quotes", pystr, idx);
+                    goto bail;
+                }
+
+                Py_ssize_t kstart = idx + 1;
+                Py_ssize_t klimit = kstart + JSON_KEY_CACHE_MAXLEN;
+                if (klimit > end_idx + 1) {
+                    klimit = end_idx + 1;
+                }
+                Py_ssize_t kend = kstart;
+                uint64_t kh = 14695981039346656037ULL;
+                Py_UCS2 kmax = 0;
+                bool clean_short = false;
+                while (kend < klimit) {
+                    Py_UCS2 ch = data[kend];
+                    if (ch == '"') {
+                        clean_short = true;
+                        break;
+                    }
+                    if (ch == '\\' || (ch <= 0x1f && s->strict)) {
+                        break;
+                    }
+                    kmax |= ch;
+                    kh = (kh ^ ch) * 1099511628211ULL;
+                    kend++;
+                }
+
+                if (clean_short) {
+                    Py_ssize_t klen = kend - kstart;
+                    size_t slot = (size_t)((kh ^ (kh >> 17)) & JSON_KEY_CACHE_MASK);
+                    PyObject *cand = kcache->keys[slot];
+                    if (cand != NULL && kcache->hashes[slot] == kh &&
+                        PyUnicode_GET_LENGTH(cand) == klen)
+                    {
+                        if (kmax <= 0xFF) {
+                            if (PyUnicode_KIND(cand) == PyUnicode_1BYTE_KIND) {
+                                const Py_UCS1 *cdata = PyUnicode_1BYTE_DATA(cand);
+                                Py_ssize_t ci = 0;
+                                for (; ci < klen; ci++) {
+                                    if (cdata[ci] != data[kstart + ci]) {
+                                        break;
+                                    }
+                                }
+                                if (ci == klen) {
+                                    borrowed_key = cand;
+                                    next_idx = kend + 1;
+                                }
+                            }
+                        }
+                        else if (PyUnicode_KIND(cand) == PyUnicode_2BYTE_KIND &&
+                                 memcmp(PyUnicode_2BYTE_DATA(cand), data + kstart,
+                                        (size_t)klen * sizeof(Py_UCS2)) == 0)
+                        {
+                            borrowed_key = cand;
+                            next_idx = kend + 1;
+                        }
+                    }
+
+                    if (borrowed_key == NULL) {
+                        if (kmax <= 0x7F) {
+                            key = PyUnicode_New(klen, 127);
+                            if (key == NULL)
+                                goto bail;
+                            Py_UCS1 *dst = PyUnicode_1BYTE_DATA(key);
+                            for (Py_ssize_t ci = 0; ci < klen; ci++) {
+                                dst[ci] = (Py_UCS1)data[kstart + ci];
+                            }
+                        }
+                        else if (kmax <= 0xFF) {
+                            key = PyUnicode_New(klen, 255);
+                            if (key == NULL)
+                                goto bail;
+                            Py_UCS1 *dst = PyUnicode_1BYTE_DATA(key);
+                            for (Py_ssize_t ci = 0; ci < klen; ci++) {
+                                dst[ci] = (Py_UCS1)data[kstart + ci];
+                            }
+                        }
+                        else {
+                            key = PyUnicode_New(klen, kmax);
+                            if (key == NULL)
+                                goto bail;
+                            memcpy(PyUnicode_2BYTE_DATA(key), data + kstart,
+                                   (size_t)klen * sizeof(Py_UCS2));
+                        }
+                        if (PyDict_SetDefaultRef(memo, key, key, &memokey) < 0)
+                            goto bail;
+                        Py_SETREF(key, memokey);
+                        if (PyUnicode_KIND(key) != PyUnicode_4BYTE_KIND) {
+                            kcache->keys[slot] = key;
+                            kcache->hashes[slot] = kh;
+                        }
+                        next_idx = kend + 1;
+                    }
+                }
+                else {
+                    key = scanstring_unicode(pystr, idx + 1, s->strict, &next_idx);
+                    if (key == NULL)
+                        goto bail;
+                    if (PyDict_SetDefaultRef(memo, key, key, &memokey) < 0) {
+                        goto bail;
+                    }
+                    Py_SETREF(key, memokey);
+                }
+                idx = json_skip_ws_ucs2(data, next_idx, end_idx);
+
+                if (idx > end_idx || data[idx] != ':') {
+                    raise_errmsg("Expecting ':' delimiter", pystr, idx);
+                    goto bail;
+                }
+                idx = json_skip_ws_ucs2(data, idx + 1, end_idx);
+
+                val = scan_once_unicode(s, memo, kcache, scache, pystr, idx, &next_idx);
+                if (val == NULL)
+                    goto bail;
+
+                JSON_STAGE_OR_SET(borrowed_key != NULL ? borrowed_key : key);
+                idx = json_skip_ws_ucs2(data, next_idx, end_idx);
+
+                if (idx <= end_idx && data[idx] == '}')
+                    break;
+                if (idx > end_idx || data[idx] != ',') {
+                    raise_errmsg("Expecting ',' delimiter", pystr, idx);
+                    goto bail;
+                }
+                comma_idx = idx;
+                idx = json_skip_ws_ucs2(data, idx + 1, end_idx);
 
                 if (idx <= end_idx && data[idx] == '}') {
                     raise_errmsg("Illegal trailing comma before end of object", pystr, comma_idx);
@@ -1503,28 +1917,11 @@ _parse_object_unicode(PyScannerObject *s, PyObject *memo, JsonKeyCache *kcache,
             while (idx <= end_idx && IS_WHITESPACE(PyUnicode_READ(kind, str, idx))) idx++;
 
             /* read any JSON term */
-            val = scan_once_unicode(s, memo, kcache, pystr, idx, &next_idx);
+            val = scan_once_unicode(s, memo, kcache, scache, pystr, idx, &next_idx);
             if (val == NULL)
                 goto bail;
 
-            if (has_pairs_hook) {
-                PyObject *item = PyTuple_Pack(2, key, val);
-                if (item == NULL)
-                    goto bail;
-                Py_CLEAR(key);
-                Py_CLEAR(val);
-                if (PyList_Append(rval, item) == -1) {
-                    Py_DECREF(item);
-                    goto bail;
-                }
-                Py_DECREF(item);
-            }
-            else {
-                if (PyDict_SetItem(rval, key, val) < 0)
-                    goto bail;
-                Py_CLEAR(key);
-                Py_CLEAR(val);
-            }
+            JSON_STAGE_OR_SET(key);
             idx = next_idx;
 
             /* skip whitespace before } or , */
@@ -1550,7 +1947,29 @@ _parse_object_unicode(PyScannerObject *s, PyObject *memo, JsonKeyCache *kcache,
         }
     }
 
+#undef JSON_STAGE_OR_SET
+
 obj_done:
+    if (use_stack && rval == NULL) {
+        if (stack_n == 0) {
+            rval = PyDict_New();
+            if (rval == NULL) {
+                goto bail;
+            }
+        }
+        else {
+            rval = json_build_object_dict(scache,
+                                          scache->stage_keys + stage_base,
+                                          scache->stage_vals + stage_base,
+                                          stack_n, shape_sig);
+            if (rval == NULL) {
+                goto bail;
+            }
+            scache->stage_top = stage_base;
+            stack_n = 0;
+        }
+    }
+
     *next_idx_ptr = idx + 1;
 
     if (has_pairs_hook) {
@@ -1567,6 +1986,10 @@ obj_done:
     }
     return rval;
 bail:
+    for (Py_ssize_t si = 0; si < stack_n; si++) {
+        Py_DECREF(scache->stage_vals[stage_base + si]);
+    }
+    scache->stage_top = stage_base;
     Py_XDECREF(key);
     Py_XDECREF(val);
     Py_XDECREF(rval);
@@ -1575,6 +1998,7 @@ bail:
 
 static PyObject *
 _parse_array_unicode(PyScannerObject *s, PyObject *memo, JsonKeyCache *kcache,
+                     JsonShapeCache *scache,
                      PyObject *pystr, Py_ssize_t idx, Py_ssize_t *next_idx_ptr) {
     /* Read a JSON array from PyUnicode pystr.
     idx is the index of the first character after the opening brace.
@@ -1605,7 +2029,7 @@ _parse_array_unicode(PyScannerObject *s, PyObject *memo, JsonKeyCache *kcache,
             return PyList_New(0);
         }
         while (1) {
-            val = scan_once_unicode(s, memo, kcache, pystr, idx, &next_idx);
+            val = scan_once_unicode(s, memo, kcache, scache, pystr, idx, &next_idx);
             if (val == NULL)
                 goto bail;
 
@@ -1665,6 +2089,74 @@ _parse_array_unicode(PyScannerObject *s, PyObject *memo, JsonKeyCache *kcache,
         return rval;
     }
 
+    if (kind == PyUnicode_2BYTE_KIND) {
+        const Py_UCS2 *data = (const Py_UCS2 *)str;
+        idx = json_skip_ws_ucs2(data, idx, end_idx);
+        if (idx <= end_idx && data[idx] == ']') {
+            *next_idx_ptr = idx + 1;
+            return PyList_New(0);
+        }
+        while (1) {
+            val = scan_once_unicode(s, memo, kcache, scache, pystr, idx, &next_idx);
+            if (val == NULL)
+                goto bail;
+
+            if (rval == NULL) {
+                if (stack_n < 16) {
+                    stack_items[stack_n++] = val;
+                    val = NULL;
+                }
+                else {
+                    rval = PyList_New(16);
+                    if (rval == NULL)
+                        goto bail;
+                    for (Py_ssize_t si = 0; si < 16; si++) {
+                        PyList_SET_ITEM(rval, si, stack_items[si]);
+                    }
+                    stack_n = 0;
+                    if (PyList_Append(rval, val) == -1)
+                        goto bail;
+                    Py_CLEAR(val);
+                }
+            }
+            else {
+                if (PyList_Append(rval, val) == -1)
+                    goto bail;
+                Py_CLEAR(val);
+            }
+            idx = json_skip_ws_ucs2(data, next_idx, end_idx);
+
+            if (idx <= end_idx && data[idx] == ']')
+                break;
+            if (idx > end_idx || data[idx] != ',') {
+                raise_errmsg("Expecting ',' delimiter", pystr, idx);
+                goto bail;
+            }
+            comma_idx = idx;
+            idx = json_skip_ws_ucs2(data, idx + 1, end_idx);
+
+            if (idx <= end_idx && data[idx] == ']') {
+                raise_errmsg("Illegal trailing comma before end of array", pystr, comma_idx);
+                goto bail;
+            }
+        }
+        if (idx > end_idx || data[idx] != ']') {
+            raise_errmsg("Expecting value", pystr, end_idx);
+            goto bail;
+        }
+        if (rval == NULL) {
+            rval = PyList_New(stack_n);
+            if (rval == NULL)
+                goto bail;
+            for (Py_ssize_t si = 0; si < stack_n; si++) {
+                PyList_SET_ITEM(rval, si, stack_items[si]);
+            }
+            stack_n = 0;
+        }
+        *next_idx_ptr = idx + 1;
+        return rval;
+    }
+
     rval = PyList_New(0);
     if (rval == NULL)
         return NULL;
@@ -1677,7 +2169,7 @@ _parse_array_unicode(PyScannerObject *s, PyObject *memo, JsonKeyCache *kcache,
         while (1) {
 
             /* read any JSON term  */
-            val = scan_once_unicode(s, memo, kcache, pystr, idx, &next_idx);
+            val = scan_once_unicode(s, memo, kcache, scache, pystr, idx, &next_idx);
             if (val == NULL)
                 goto bail;
 
@@ -1947,6 +2439,185 @@ _match_number_unicode(PyScannerObject *s, PyObject *pystr, Py_ssize_t start, Py_
         }
     }
 
+    if (kind == PyUnicode_2BYTE_KIND) {
+        const Py_UCS2 *data = (const Py_UCS2 *)str;
+        bool neg = false;
+        uint64_t sig = 0;
+        int sig_digits = 0;
+        bool too_many_sig = false;
+        int64_t exp10 = 0;
+
+        if (data[idx] == '-') {
+            neg = true;
+            idx++;
+            if (idx > end_idx) {
+                raise_stop_iteration(start);
+                return NULL;
+            }
+        }
+
+        if (data[idx] >= '1' && data[idx] <= '9') {
+            sig = (uint64_t)(data[idx] - '0');
+            sig_digits = 1;
+            idx++;
+            while (idx <= end_idx && ((unsigned int)data[idx] - (unsigned int)'0') <= 9U) {
+                if (sig_digits < 19) {
+                    sig = sig * 10ULL + (uint64_t)(data[idx] - '0');
+                    sig_digits++;
+                }
+                else {
+                    too_many_sig = true;
+                }
+                idx++;
+            }
+        }
+        else if (data[idx] == '0') {
+            idx++;
+        }
+        else {
+            raise_stop_iteration(start);
+            return NULL;
+        }
+
+        if (idx < end_idx && data[idx] == '.' &&
+            ((unsigned int)data[idx + 1] - (unsigned int)'0') <= 9U)
+        {
+            is_float = 1;
+            idx++;
+            while (idx <= end_idx && ((unsigned int)data[idx] - (unsigned int)'0') <= 9U) {
+                unsigned int d = (unsigned int)(data[idx] - '0');
+                if (sig_digits == 0) {
+                    if (d != 0U) {
+                        sig = d;
+                        sig_digits = 1;
+                    }
+                    exp10--;
+                    if (exp10 < -1000000LL) {
+                        too_many_sig = true;
+                    }
+                }
+                else if (sig_digits < 19) {
+                    sig = sig * 10ULL + d;
+                    sig_digits++;
+                    exp10--;
+                }
+                else {
+                    too_many_sig = true;
+                }
+                idx++;
+            }
+        }
+
+        if (idx < end_idx && (data[idx] == 'e' || data[idx] == 'E')) {
+            Py_ssize_t e_start = idx;
+            idx++;
+            bool eneg = false;
+            if (idx < end_idx && (data[idx] == '-' || data[idx] == '+')) {
+                eneg = (data[idx] == '-');
+                idx++;
+            }
+            Py_ssize_t edig_start = idx;
+            int64_t eval = 0;
+            while (idx <= end_idx && ((unsigned int)data[idx] - (unsigned int)'0') <= 9U) {
+                if (eval < 1000000LL) {
+                    eval = eval * 10LL + (data[idx] - '0');
+                }
+                else {
+                    too_many_sig = true;
+                }
+                idx++;
+            }
+            if (idx > edig_start) {
+                is_float = 1;
+                exp10 += eneg ? -eval : eval;
+            }
+            else {
+                idx = e_start;
+            }
+        }
+
+        if (is_float && s->parse_float != (PyObject *)&PyFloat_Type)
+            custom_func = s->parse_float;
+        else if (!is_float && s->parse_int != (PyObject *)&PyLong_Type)
+            custom_func = s->parse_int;
+        else
+            custom_func = NULL;
+
+        if (custom_func == NULL) {
+            if (!is_float) {
+                if (!too_many_sig && sig_digits <= 18) {
+                    int64_t iv = neg ? -(int64_t)sig : (int64_t)sig;
+                    *next_idx_ptr = idx;
+                    return PyLong_FromLongLong(iv);
+                }
+                Py_ssize_t n = idx - start;
+                if (n < 128) {
+                    char sbuf[128];
+                    for (Py_ssize_t ni = 0; ni < n; ni++) {
+                        sbuf[ni] = (char)data[start + ni];
+                    }
+                    sbuf[n] = '\0';
+                    rval = PyLong_FromString(sbuf, NULL, 10);
+                    *next_idx_ptr = idx;
+                    return rval;
+                }
+            }
+            else {
+#ifdef _PY_HAVE_FAST_FLOAT
+                double dval;
+                if (!too_many_sig && _py_el_compute_double(sig, exp10, neg, &dval)) {
+                    *next_idx_ptr = idx;
+                    return PyFloat_FromDouble(dval);
+                }
+#endif
+                Py_ssize_t n = idx - start;
+                if (n < 128) {
+                    char sbuf[128];
+                    for (Py_ssize_t ni = 0; ni < n; ni++) {
+                        sbuf[ni] = (char)data[start + ni];
+                    }
+                    sbuf[n] = '\0';
+                    double dval = PyOS_string_to_double(sbuf, NULL, NULL);
+                    if (dval == -1.0 && PyErr_Occurred()) {
+                        return NULL;
+                    }
+                    *next_idx_ptr = idx;
+                    return PyFloat_FromDouble(dval);
+                }
+            }
+        }
+        else {
+            numstr = PyUnicode_FromKindAndData(PyUnicode_2BYTE_KIND,
+                                               data + start,
+                                               idx - start);
+            if (numstr == NULL)
+                return NULL;
+            rval = PyObject_CallOneArg(custom_func, numstr);
+            Py_DECREF(numstr);
+            *next_idx_ptr = idx;
+            return rval;
+        }
+
+        /* Long (>= 128 chars) fallback */
+        {
+            Py_ssize_t n = idx - start;
+            numstr = PyBytes_FromStringAndSize(NULL, n);
+            if (numstr == NULL)
+                return NULL;
+            char *buf = PyBytes_AS_STRING(numstr);
+            for (Py_ssize_t ni = 0; ni < n; ni++) {
+                buf[ni] = (char)data[start + ni];
+            }
+            if (is_float)
+                rval = PyFloat_FromString(numstr);
+            else
+                rval = PyLong_FromString(buf, NULL, 10);
+            Py_DECREF(numstr);
+            *next_idx_ptr = idx;
+            return rval;
+        }
+    }
+
     /* read a sign if it's there, make sure it's not the end of the string */
     if (PyUnicode_READ(kind, str, idx) == '-') {
         idx++;
@@ -2039,6 +2710,7 @@ _match_number_unicode(PyScannerObject *s, PyObject *pystr, Py_ssize_t start, Py_
 
 static PyObject *
 scan_once_unicode(PyScannerObject *s, PyObject *memo, JsonKeyCache *kcache,
+                  JsonShapeCache *scache,
                   PyObject *pystr, Py_ssize_t idx, Py_ssize_t *next_idx_ptr)
 {
     /* Read one JSON term (of any kind) from PyUnicode pystr.
@@ -2075,14 +2747,14 @@ scan_once_unicode(PyScannerObject *s, PyObject *memo, JsonKeyCache *kcache,
                 if (_Py_EnterRecursiveCall(" while decoding a JSON object "
                                            "from a unicode string"))
                     return NULL;
-                res = _parse_object_unicode(s, memo, kcache, pystr, idx + 1, next_idx_ptr);
+                res = _parse_object_unicode(s, memo, kcache, scache, pystr, idx + 1, next_idx_ptr);
                 _Py_LeaveRecursiveCall();
                 return res;
             case '[':
                 if (_Py_EnterRecursiveCall(" while decoding a JSON array "
                                            "from a unicode string"))
                     return NULL;
-                res = _parse_array_unicode(s, memo, kcache, pystr, idx + 1, next_idx_ptr);
+                res = _parse_array_unicode(s, memo, kcache, scache, pystr, idx + 1, next_idx_ptr);
                 _Py_LeaveRecursiveCall();
                 return res;
             case 'n':
@@ -2122,6 +2794,74 @@ scan_once_unicode(PyScannerObject *s, PyObject *memo, JsonKeyCache *kcache,
         return _match_number_unicode(s, pystr, idx, next_idx_ptr);
     }
 
+    if (kind == PyUnicode_2BYTE_KIND) {
+        const Py_UCS2 *data = (const Py_UCS2 *)str;
+        switch (data[idx]) {
+            case '"':
+                return scanstring_unicode(pystr, idx + 1, s->strict, next_idx_ptr);
+            case '{':
+                if (_Py_EnterRecursiveCall(" while decoding a JSON object "
+                                           "from a unicode string"))
+                    return NULL;
+                res = _parse_object_unicode(s, memo, kcache, scache, pystr, idx + 1, next_idx_ptr);
+                _Py_LeaveRecursiveCall();
+                return res;
+            case '[':
+                if (_Py_EnterRecursiveCall(" while decoding a JSON array "
+                                           "from a unicode string"))
+                    return NULL;
+                res = _parse_array_unicode(s, memo, kcache, scache, pystr, idx + 1, next_idx_ptr);
+                _Py_LeaveRecursiveCall();
+                return res;
+            case 'n':
+                if (idx + 3 < length &&
+                    data[idx + 1] == 'u' && data[idx + 2] == 'l' && data[idx + 3] == 'l') {
+                    *next_idx_ptr = idx + 4;
+                    Py_RETURN_NONE;
+                }
+                break;
+            case 't':
+                if (idx + 3 < length &&
+                    data[idx + 1] == 'r' && data[idx + 2] == 'u' && data[idx + 3] == 'e') {
+                    *next_idx_ptr = idx + 4;
+                    Py_RETURN_TRUE;
+                }
+                break;
+            case 'f':
+                if (idx + 4 < length &&
+                    data[idx + 1] == 'a' && data[idx + 2] == 'l' &&
+                    data[idx + 3] == 's' && data[idx + 4] == 'e') {
+                    *next_idx_ptr = idx + 5;
+                    Py_RETURN_FALSE;
+                }
+                break;
+            case 'N':
+                if (idx + 2 < length && data[idx + 1] == 'a' && data[idx + 2] == 'N') {
+                    return _parse_constant(s, "NaN", idx, next_idx_ptr);
+                }
+                break;
+            case 'I':
+                if (idx + 7 < length &&
+                    data[idx + 1] == 'n' && data[idx + 2] == 'f' &&
+                    data[idx + 3] == 'i' && data[idx + 4] == 'n' &&
+                    data[idx + 5] == 'i' && data[idx + 6] == 't' &&
+                    data[idx + 7] == 'y') {
+                    return _parse_constant(s, "Infinity", idx, next_idx_ptr);
+                }
+                break;
+            case '-':
+                if (idx + 8 < length &&
+                    data[idx + 1] == 'I' && data[idx + 2] == 'n' &&
+                    data[idx + 3] == 'f' && data[idx + 4] == 'i' &&
+                    data[idx + 5] == 'n' && data[idx + 6] == 'i' &&
+                    data[idx + 7] == 't' && data[idx + 8] == 'y') {
+                    return _parse_constant(s, "-Infinity", idx, next_idx_ptr);
+                }
+                break;
+        }
+        return _match_number_unicode(s, pystr, idx, next_idx_ptr);
+    }
+
     switch (PyUnicode_READ(kind, str, idx)) {
         case '"':
             /* string */
@@ -2131,7 +2871,7 @@ scan_once_unicode(PyScannerObject *s, PyObject *memo, JsonKeyCache *kcache,
             if (_Py_EnterRecursiveCall(" while decoding a JSON object "
                                        "from a unicode string"))
                 return NULL;
-            res = _parse_object_unicode(s, memo, kcache, pystr, idx + 1, next_idx_ptr);
+            res = _parse_object_unicode(s, memo, kcache, scache, pystr, idx + 1, next_idx_ptr);
             _Py_LeaveRecursiveCall();
             return res;
         case '[':
@@ -2139,7 +2879,7 @@ scan_once_unicode(PyScannerObject *s, PyObject *memo, JsonKeyCache *kcache,
             if (_Py_EnterRecursiveCall(" while decoding a JSON array "
                                        "from a unicode string"))
                 return NULL;
-            res = _parse_array_unicode(s, memo, kcache, pystr, idx + 1, next_idx_ptr);
+            res = _parse_array_unicode(s, memo, kcache, scache, pystr, idx + 1, next_idx_ptr);
             _Py_LeaveRecursiveCall();
             return res;
         case 'n':
@@ -2228,7 +2968,10 @@ scanner_call(PyScannerObject *self, PyObject *args, PyObject *kwds)
     }
     JsonKeyCache kcache;
     memset(&kcache, 0, sizeof(kcache));
-    rval = scan_once_unicode(self, memo, &kcache, pystr, idx, &next_idx);
+    JsonShapeCache scache;
+    json_shape_cache_init(&scache);
+    rval = scan_once_unicode(self, memo, &kcache, &scache, pystr, idx, &next_idx);
+    json_shape_cache_fini(&scache);
     Py_DECREF(memo);
     if (rval == NULL)
         return NULL;

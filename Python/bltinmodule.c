@@ -5,14 +5,25 @@
 #include "pycore_call.h"          // _PyObject_CallNoArgs()
 #include "pycore_ceval.h"         // _PyEval_Vector()
 #include "pycore_compile.h"       // _PyAST_Compile()
+#include "pycore_critical_section.h" // Py_BEGIN_CRITICAL_SECTION
+#include "pycore_import.h"        // _PyImport_GetModules()
 #include "pycore_long.h"          // _PyLong_CompactValue
 #include "pycore_modsupport.h"    // _PyArg_NoKwnames()
 #include "pycore_object.h"        // _Py_AddToAllObjects()
 #include "pycore_pyerrors.h"      // _PyErr_NoMemory()
 #include "pycore_pystate.h"       // _PyThreadState_GET()
 #include "pycore_pythonrun.h"     // _Py_SourceAsString()
+#include "pycore_range.h"         // _PyRange_GetComponents()
 #include "pycore_sysmodule.h"     // _PySys_GetRequiredAttr()
 #include "pycore_tuple.h"         // _PyTuple_FromArray()
+
+#if defined(__aarch64__) && PY_LITTLE_ENDIAN && (defined(__GNUC__) || defined(__clang__))
+#  include <arm_neon.h>
+#  define BLTIN_SIMD_NEON 1
+#elif defined(__SSE2__) || (defined(_MSC_VER) && defined(_M_X64))
+#  include <emmintrin.h>
+#  define BLTIN_SIMD_SSE2 1
+#endif
 
 #include "clinic/bltinmodule.c.h"
 
@@ -2565,12 +2576,624 @@ This function is intended specifically for use with numeric values and may
 reject non-numeric types.
 [clinic start generated code]*/
 
+#ifndef SLOW_SUM
+static uint64_t
+bltin_sum_uint8(const unsigned char *p, Py_ssize_t len)
+{
+    uint64_t total = 0;
+    Py_ssize_t i = 0;
+#if defined(BLTIN_SIMD_NEON)
+    /* 32 iterations * 64B = 2048B per uint16 flush:
+       each uint16 lane sums at most 2 * 4 * 32 = 256 bytes,
+       max 256 * 255 = 65280 <= 65535 (provably zero overflow). */
+    while (len - i >= 64) {
+        Py_ssize_t iters = (len - i) >> 6;
+        if (iters > 32) {
+            iters = 32;
+        }
+        uint16x8_t acc16 = vdupq_n_u16(0);
+        for (Py_ssize_t c = 0; c < iters; c++) {
+            uint8x16_t v0 = vld1q_u8(p + i);
+            uint8x16_t v1 = vld1q_u8(p + i + 16);
+            uint8x16_t v2 = vld1q_u8(p + i + 32);
+            uint8x16_t v3 = vld1q_u8(p + i + 48);
+            acc16 = vpadalq_u8(acc16, v0);
+            acc16 = vpadalq_u8(acc16, v1);
+            acc16 = vpadalq_u8(acc16, v2);
+            acc16 = vpadalq_u8(acc16, v3);
+            i += 64;
+        }
+        total += (uint64_t)vaddvq_u32(vpaddlq_u16(acc16));
+    }
+    if (len - i >= 16) {
+        uint16x8_t acc16 = vdupq_n_u16(0);
+        while (len - i >= 16) {
+            acc16 = vpadalq_u8(acc16, vld1q_u8(p + i));
+            i += 16;
+        }
+        total += (uint64_t)vaddvq_u32(vpaddlq_u16(acc16));
+    }
+#elif defined(BLTIN_SIMD_SSE2)
+    const __m128i zero = _mm_setzero_si128();
+    __m128i acc = _mm_setzero_si128();
+    while (len - i >= 64) {
+        acc = _mm_add_epi64(acc, _mm_sad_epu8(_mm_loadu_si128((const __m128i *)(p + i)), zero));
+        acc = _mm_add_epi64(acc, _mm_sad_epu8(_mm_loadu_si128((const __m128i *)(p + i + 16)), zero));
+        acc = _mm_add_epi64(acc, _mm_sad_epu8(_mm_loadu_si128((const __m128i *)(p + i + 32)), zero));
+        acc = _mm_add_epi64(acc, _mm_sad_epu8(_mm_loadu_si128((const __m128i *)(p + i + 48)), zero));
+        i += 64;
+    }
+    while (len - i >= 16) {
+        acc = _mm_add_epi64(acc, _mm_sad_epu8(_mm_loadu_si128((const __m128i *)(p + i)), zero));
+        i += 16;
+    }
+    uint64_t lanes[2];
+    _mm_storeu_si128((__m128i *)lanes, acc);
+    total += lanes[0] + lanes[1];
+#endif
+    for (; i < len; i++) {
+        total += p[i];
+    }
+    return total;
+}
+
+static inline int
+sum_add_ssize_overflow(Py_ssize_t a, Py_ssize_t b, Py_ssize_t *out)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_add_overflow(a, b, out);
+#else
+    if ((b > 0 && a > PY_SSIZE_T_MAX - b) || (b < 0 && a < PY_SSIZE_T_MIN - b)) {
+        return 1;
+    }
+    *out = a + b;
+    return 0;
+#endif
+}
+
+#ifdef __SIZEOF_INT128__
+static inline int
+sum_u64_bit_length(uint64_t v)
+{
+    if (v == 0) {
+        return 0;
+    }
+#if defined(__GNUC__) || defined(__clang__)
+    return 64 - __builtin_clzll(v);
+#else
+    int bits = 0;
+    while (v != 0) {
+        bits++;
+        v >>= 1;
+    }
+    return bits;
+#endif
+}
+#endif
+
+static int
+sum_is_exact_array_type(PyTypeObject *tp)
+{
+    if (!(tp->tp_flags & Py_TPFLAGS_IMMUTABLETYPE) ||
+        tp->tp_base != &PyBaseObject_Type ||
+        strcmp(tp->tp_name, "array.array") != 0)
+    {
+        return 0;
+    }
+    PyObject *modules = _PyImport_GetModules(_PyInterpreterState_GET());
+    if (modules == NULL) {
+        return 0;
+    }
+    PyObject *arr_mod = NULL;
+    int rc = PyDict_GetItemStringRef(modules, "array", &arr_mod);
+    if (rc <= 0) {
+        return rc;
+    }
+    int is_match = 0;
+    if (PyModule_Check(arr_mod)) {
+        PyObject *arr_dict = PyModule_GetDict(arr_mod);
+        if (arr_dict != NULL) {
+            PyObject *arr_type = NULL;
+            rc = PyDict_GetItemStringRef(arr_dict, "array", &arr_type);
+            if (rc < 0) {
+                Py_DECREF(arr_mod);
+                return -1;
+            }
+            if (rc > 0) {
+                is_match = (arr_type == (PyObject *)tp);
+                Py_DECREF(arr_type);
+            }
+        }
+    }
+    Py_DECREF(arr_mod);
+    return is_match;
+}
+
+static PyObject *
+sum_sequence_fast(PyObject *iterable, PyObject *start, int is_list)
+{
+    Py_ssize_t n;
+    Py_ssize_t i = 0;
+    int mode = 0; /* 0 = int, 1 = float, 2 = exited int loop, 3 = exited float loop */
+    Py_ssize_t i_result = 0;
+    double f_result = 0.0;
+    double c = 0.0;
+    PyObject *result = NULL;
+
+    assert(start == NULL || PyLong_CheckExact(start) || PyFloat_CheckExact(start));
+    if (start == NULL) {
+        mode = 0;
+        i_result = 0;
+    }
+    else if (PyLong_CheckExact(start)) {
+        int ov = 0;
+        i_result = PyLong_AsLongAndOverflow(start, &ov);
+        if (ov == 0) {
+            mode = 0;
+        }
+        else {
+            /* Match stock 3.13: if start overflows C long, skip BOTH int
+               and compensated float fast loops and sum via PyNumber_Add. */
+            result = Py_NewRef(start);
+            goto plain_loop;
+        }
+    }
+    else {
+        mode = 1;
+        f_result = PyFloat_AS_DOUBLE(start);
+    }
+
+resume_fast:
+    {
+        int done = 0; /* 0=fallback, 1=empty, 2=int done, 3=float done */
+        Py_BEGIN_CRITICAL_SECTION(iterable);
+        n = is_list ? PyList_GET_SIZE(iterable) : PyTuple_GET_SIZE(iterable);
+        if (i == 0 && n == 0) {
+            done = 1;
+        }
+        else {
+            PyObject **items = is_list
+                ? ((PyListObject *)iterable)->ob_item
+                : ((PyTupleObject *)iterable)->ob_item;
+
+            if (mode == 0) {
+                for (; i < n; i++) {
+#if defined(__GNUC__) || defined(__clang__)
+                    if (i + 8 < n) {
+                        __builtin_prefetch(items[i + 8], 0, 0);
+                    }
+#endif
+                    PyObject *item = items[i];
+                    if (PyLong_CheckExact(item) || PyBool_Check(item)) {
+                        Py_ssize_t b;
+                        int ov = 0;
+                        if (_PyLong_IsCompact((PyLongObject *)item)) {
+                            b = _PyLong_CompactValue((PyLongObject *)item);
+                        }
+                        else {
+                            b = PyLong_AsLongAndOverflow(item, &ov);
+                        }
+                        Py_ssize_t next_sum;
+                        if (ov == 0 && !sum_add_ssize_overflow(i_result, b, &next_sum)) {
+                            i_result = next_sum;
+                            continue;
+                        }
+                        mode = 2;
+                        break;
+                    }
+                    if (PyFloat_CheckExact(item)) {
+                        /* Seamless int -> float transition matching PyNumber_Add(i_result, item).
+                           Notice 0.0 + (-0.0) == +0.0, matching sum([-0.0]) -> 0.0. */
+                        f_result = (double)i_result + PyFloat_AS_DOUBLE(item);
+                        c = 0.0;
+                        i++;
+                        mode = 1;
+                        break;
+                    }
+                    mode = 2;
+                    break;
+                }
+                if (mode == 0) {
+                    done = 2;
+                }
+            }
+
+            if (mode == 1) {
+                for (; i < n; i++) {
+#if defined(__GNUC__) || defined(__clang__)
+                    if (i + 8 < n) {
+                        __builtin_prefetch(items[i + 8], 0, 0);
+                    }
+#endif
+                    PyObject *item = items[i];
+                    if (PyFloat_CheckExact(item)) {
+                        double x = PyFloat_AS_DOUBLE(item);
+                        double t = f_result + x;
+                        if (fabs(f_result) >= fabs(x)) {
+                            c += (f_result - t) + x;
+                        }
+                        else {
+                            c += (x - t) + f_result;
+                        }
+                        f_result = t;
+                        continue;
+                    }
+                    if (PyLong_Check(item)) {
+                        long value;
+                        int ov = 0;
+                        if (_PyLong_IsCompact((PyLongObject *)item)) {
+                            value = (long)_PyLong_CompactValue((PyLongObject *)item);
+                        }
+                        else {
+                            value = PyLong_AsLongAndOverflow(item, &ov);
+                        }
+                        if (ov == 0) {
+                            f_result += (double)value;
+                            continue;
+                        }
+                    }
+                    mode = 3; /* fallback from float */
+                    break;
+                }
+                if (mode == 1) {
+                    done = 3;
+                }
+            }
+        }
+        Py_END_CRITICAL_SECTION();
+
+        if (done == 1) {
+            return start != NULL ? Py_NewRef(start) : PyLong_FromLong(0);
+        }
+        if (done == 2) {
+            return PyLong_FromSsize_t(i_result);
+        }
+        if (done == 3) {
+            if (c && Py_IS_FINITE(c)) {
+                f_result += c;
+            }
+            return PyFloat_FromDouble(f_result);
+        }
+    }
+
+    /* General fallback from index i (re-reads list size each step in case
+       custom __add__ / __radd__ mutates the list during summation). */
+    if (mode == 3) {
+        if (c && Py_IS_FINITE(c)) {
+            f_result += c;
+        }
+        result = PyFloat_FromDouble(f_result);
+    }
+    else {
+        result = PyLong_FromSsize_t(i_result);
+    }
+    if (result == NULL) {
+        return NULL;
+    }
+
+    /* If we exited int mode (mode == 2) on a non-int item (e.g. a float
+       subclass whose __radd__ returns an exact float), do one generic add
+       and resume the compensated float loop if result became an exact float,
+       matching stock CPython 3.13 bit-for-bit. */
+    if (mode == 2) {
+        PyObject *item = NULL;
+        if (is_list) {
+            Py_BEGIN_CRITICAL_SECTION(iterable);
+            if (i < PyList_GET_SIZE(iterable)) {
+                item = Py_NewRef(PyList_GET_ITEM(iterable, i));
+                i++;
+            }
+            Py_END_CRITICAL_SECTION();
+        }
+        else if (i < PyTuple_GET_SIZE(iterable)) {
+            item = Py_NewRef(PyTuple_GET_ITEM(iterable, i));
+            i++;
+        }
+        if (item == NULL) {
+            return result;
+        }
+        PyObject *temp = PyNumber_Add(result, item);
+        Py_DECREF(result);
+        Py_DECREF(item);
+        result = temp;
+        if (result == NULL) {
+            return NULL;
+        }
+        if (PyFloat_CheckExact(result)) {
+            f_result = PyFloat_AS_DOUBLE(result);
+            c = 0.0;
+            Py_CLEAR(result);
+            mode = 1;
+            goto resume_fast;
+        }
+    }
+
+plain_loop:
+    if (is_list) {
+        for (;;) {
+            PyObject *item = NULL;
+            Py_BEGIN_CRITICAL_SECTION(iterable);
+            if (i < PyList_GET_SIZE(iterable)) {
+                item = Py_NewRef(PyList_GET_ITEM(iterable, i));
+                i++;
+            }
+            Py_END_CRITICAL_SECTION();
+            if (item == NULL) {
+                break;
+            }
+            PyObject *temp = PyNumber_Add(result, item);
+            Py_DECREF(result);
+            Py_DECREF(item);
+            result = temp;
+            if (result == NULL) {
+                return NULL;
+            }
+        }
+    }
+    else {
+        PyObject **titems = ((PyTupleObject *)iterable)->ob_item;
+        Py_ssize_t tlen = PyTuple_GET_SIZE(iterable);
+        for (; i < tlen; i++) {
+            PyObject *item = Py_NewRef(titems[i]);
+            PyObject *temp = PyNumber_Add(result, item);
+            Py_DECREF(result);
+            Py_DECREF(item);
+            result = temp;
+            if (result == NULL) {
+                return NULL;
+            }
+        }
+    }
+    return result;
+}
+#endif
+
 static PyObject *
 builtin_sum_impl(PyObject *module, PyObject *iterable, PyObject *start)
 /*[clinic end generated code: output=df758cec7d1d302f input=162b50765250d222]*/
 {
     PyObject *result = start;
     PyObject *temp, *item, *iter;
+
+#ifndef SLOW_SUM
+    /* Direct iterator-free fast paths for built-in sequences & buffers.
+       Only entered when start is NULL, exact int, or exact float; rejected
+       start types (str/bytes/bytearray) fall through to stock code so
+       PyObject_GetIter() error precedence (e.g. released/2D memoryview)
+       matches stock CPython 3.13 exactly. */
+    if (PyList_CheckExact(iterable) || PyTuple_CheckExact(iterable)) {
+        if (start == NULL || PyLong_CheckExact(start) || PyFloat_CheckExact(start)) {
+            return sum_sequence_fast(iterable, start, PyList_CheckExact(iterable));
+        }
+    }
+    else if (PyRange_Check(iterable)) {
+        if (start == NULL || PyLong_CheckExact(start)) {
+            PyObject *r_start, *r_step, *r_len;
+            if (_PyRange_GetComponents(iterable, &r_start, &r_step, &r_len)) {
+                int ov_n = 0;
+                long long rn = PyLong_AsLongLongAndOverflow(r_len, &ov_n);
+                if (ov_n == 0 && rn == 0) {
+                    return start != NULL ? Py_NewRef(start) : PyLong_FromLong(0);
+                }
+#ifdef __SIZEOF_INT128__
+                int ov_a = 0, ov_d = 0;
+                long long rstart = PyLong_AsLongLongAndOverflow(r_start, &ov_a);
+                long long rstep = PyLong_AsLongLongAndOverflow(r_step, &ov_d);
+                if (ov_n == 0 && ov_a == 0 && ov_d == 0) {
+                    /* rn > 0 fits in signed 64-bit, so half_nn1 = rn*(rn-1)/2 < 2^125.
+                       Guard bit-lengths before multiplying so no __muloti4 libcall
+                       is needed (portable across Clang+libgcc and compiler-rt). */
+                    unsigned __int128 half_nn1 = (rn & 1)
+                        ? ((unsigned __int128)(uint64_t)rn *
+                           (unsigned __int128)(uint64_t)((rn - 1) >> 1))
+                        : ((unsigned __int128)(uint64_t)(rn >> 1) *
+                           (unsigned __int128)(uint64_t)(rn - 1));
+                    uint64_t half_hi = (uint64_t)(half_nn1 >> 64);
+                    uint64_t half_lo = (uint64_t)half_nn1;
+                    int bits_half = half_hi ? (64 + sum_u64_bit_length(half_hi))
+                                            : sum_u64_bit_length(half_lo);
+                    uint64_t abs_step = (rstep < 0) ? (0ULL - (uint64_t)rstep) : (uint64_t)rstep;
+                    uint64_t abs_start = (rstart < 0) ? (0ULL - (uint64_t)rstart) : (uint64_t)rstart;
+                    int bits_step = sum_u64_bit_length(abs_step);
+                    int bits_rn = sum_u64_bit_length((uint64_t)rn);
+                    int bits_start = sum_u64_bit_length(abs_start);
+                    if (bits_half + bits_step <= 125 && bits_rn + bits_start <= 125) {
+                        /* |term1| < 2^125, |term2| < 2^125 => |rsum| < 2^126;
+                           adding any int64 s_init yields |total| < 2^126 + 2^63 < 2^127. */
+                        __int128 term1 = (__int128)rstep * (__int128)half_nn1;
+                        __int128 term2 = (__int128)rn * (__int128)rstart;
+                        __int128 rsum = term1 + term2;
+                        if (start == NULL) {
+                            if (rsum >= LLONG_MIN && rsum <= LLONG_MAX) {
+                                return PyLong_FromLongLong((long long)rsum);
+                            }
+                            unsigned __int128 u = (unsigned __int128)rsum;
+                            unsigned char bytes[16];
+                            for (int bi = 0; bi < 16; bi++) {
+                                bytes[bi] = (unsigned char)(u & 0xFF);
+                                u >>= 8;
+                            }
+                            return _PyLong_FromByteArray(bytes, 16, 1, 1);
+                        }
+                        int ov_s = 0;
+                        long long s_init = PyLong_AsLongLongAndOverflow(start, &ov_s);
+                        if (ov_s == 0) {
+                            __int128 total = rsum + (__int128)s_init;
+                            if (total >= LLONG_MIN && total <= LLONG_MAX) {
+                                return PyLong_FromLongLong((long long)total);
+                            }
+                            unsigned __int128 u = (unsigned __int128)total;
+                            unsigned char bytes[16];
+                            for (int bi = 0; bi < 16; bi++) {
+                                bytes[bi] = (unsigned char)(u & 0xFF);
+                                u >>= 8;
+                            }
+                            return _PyLong_FromByteArray(bytes, 16, 1, 1);
+                        }
+                        /* start is bignum: add exact range sum to start */
+                        PyObject *rsum_obj;
+                        if (rsum >= LLONG_MIN && rsum <= LLONG_MAX) {
+                            rsum_obj = PyLong_FromLongLong((long long)rsum);
+                        }
+                        else {
+                            unsigned __int128 u = (unsigned __int128)rsum;
+                            unsigned char bytes[16];
+                            for (int bi = 0; bi < 16; bi++) {
+                                bytes[bi] = (unsigned char)(u & 0xFF);
+                                u >>= 8;
+                            }
+                            rsum_obj = _PyLong_FromByteArray(bytes, 16, 1, 1);
+                        }
+                        if (rsum_obj == NULL) {
+                            return NULL;
+                        }
+                        PyObject *res = PyNumber_Add(start, rsum_obj);
+                        Py_DECREF(rsum_obj);
+                        return res;
+                    }
+                }
+#endif
+            }
+        }
+    }
+    else if (PyBytes_CheckExact(iterable) || PyByteArray_CheckExact(iterable)) {
+        if (start == NULL || PyLong_CheckExact(start)) {
+            int is_ba = PyByteArray_CheckExact(iterable);
+            uint64_t total = 0;
+            Py_ssize_t n;
+            int overflow_len = 0;
+            Py_BEGIN_CRITICAL_SECTION(iterable);
+            n = is_ba ? PyByteArray_GET_SIZE(iterable) : PyBytes_GET_SIZE(iterable);
+            if (n > PY_SSIZE_T_MAX / 256) {
+                overflow_len = 1;
+            }
+            else if (n > 0) {
+                const unsigned char *buf = is_ba
+                    ? (const unsigned char *)PyByteArray_AS_STRING(iterable)
+                    : (const unsigned char *)PyBytes_AS_STRING(iterable);
+                total = bltin_sum_uint8(buf, n);
+            }
+            Py_END_CRITICAL_SECTION();
+
+            if (!overflow_len) {
+                if (n == 0) {
+                    return start != NULL ? Py_NewRef(start) : PyLong_FromLong(0);
+                }
+                if (start == NULL) {
+                    return PyLong_FromUnsignedLongLong((unsigned long long)total);
+                }
+                int ov_s = 0;
+                long long s_init = PyLong_AsLongLongAndOverflow(start, &ov_s);
+                if (ov_s == 0) {
+                    if (s_init >= 0 &&
+                        total <= (uint64_t)ULLONG_MAX - (uint64_t)s_init)
+                    {
+                        return PyLong_FromUnsignedLongLong(
+                            (unsigned long long)s_init + (unsigned long long)total);
+                    }
+                    if (s_init < 0 && total <= (uint64_t)LLONG_MAX) {
+                        return PyLong_FromLongLong(s_init + (long long)total);
+                    }
+                }
+                PyObject *bsum = PyLong_FromUnsignedLongLong((unsigned long long)total);
+                if (bsum == NULL) {
+                    return NULL;
+                }
+                PyObject *res = PyNumber_Add(start, bsum);
+                Py_DECREF(bsum);
+                return res;
+            }
+        }
+    }
+    else if ((start == NULL || PyLong_CheckExact(start) || PyFloat_CheckExact(start)) &&
+             PyObject_CheckBuffer(iterable))
+    {
+        int is_fast_buf = PyMemoryView_Check(iterable);
+        if (!is_fast_buf) {
+            is_fast_buf = sum_is_exact_array_type(Py_TYPE(iterable));
+            if (is_fast_buf < 0) {
+                return NULL;
+            }
+        }
+        int start_ok = 0;
+        long start_long = 0;
+        if (is_fast_buf) {
+            if (start == NULL || PyFloat_CheckExact(start)) {
+                start_ok = 1;
+            }
+            else if (PyLong_CheckExact(start)) {
+                int ov_s = 0;
+                start_long = PyLong_AsLongAndOverflow(start, &ov_s);
+                /* Match stock 3.13: bignum start falls back to plain PyNumber_Add. */
+                start_ok = (ov_s == 0);
+            }
+        }
+        if (start_ok) {
+            Py_buffer view;
+            if (PyObject_GetBuffer(iterable, &view, PyBUF_ND | PyBUF_FORMAT) == 0) {
+                if (view.ndim == 1 &&
+                    view.itemsize == (Py_ssize_t)sizeof(double) &&
+                    view.format != NULL &&
+                    view.format[0] == 'd' && view.format[1] == '\0' &&
+                    PyBuffer_IsContiguous(&view, 'C'))
+                {
+                    Py_ssize_t n = view.len / (Py_ssize_t)sizeof(double);
+                    if (n == 0) {
+                        PyBuffer_Release(&view);
+                        return start != NULL ? Py_NewRef(start) : PyLong_FromLong(0);
+                    }
+                    /* Use memcpy per element so misaligned memoryview slices
+                       (e.g. memoryview(bytearray(17))[1:].cast('d')) never
+                       invoke unaligned-load UB. */
+                    const char *raw = (const char *)view.buf;
+                    double f_result;
+                    double c = 0.0;
+                    Py_ssize_t idx;
+                    if (start == NULL) {
+                        double x0;
+                        memcpy(&x0, raw, sizeof(double));
+                        f_result = 0.0 + x0;
+                        idx = 1;
+                    }
+                    else if (PyFloat_CheckExact(start)) {
+                        f_result = PyFloat_AS_DOUBLE(start);
+                        idx = 0;
+                    }
+                    else {
+                        double x0;
+                        memcpy(&x0, raw, sizeof(double));
+                        f_result = (double)start_long + x0;
+                        idx = 1;
+                    }
+                    for (; idx < n; idx++) {
+                        double x;
+                        memcpy(&x, raw + (size_t)idx * sizeof(double), sizeof(double));
+                        double t = f_result + x;
+                        if (fabs(f_result) >= fabs(x)) {
+                            c += (f_result - t) + x;
+                        }
+                        else {
+                            c += (x - t) + f_result;
+                        }
+                        f_result = t;
+                    }
+                    PyBuffer_Release(&view);
+                    if (c && Py_IS_FINITE(c)) {
+                        f_result += c;
+                    }
+                    return PyFloat_FromDouble(f_result);
+                }
+                PyBuffer_Release(&view);
+            }
+            else if (PyErr_ExceptionMatches(PyExc_MemoryError)) {
+                return NULL;
+            }
+            else {
+                PyErr_Clear();
+            }
+        }
+    }
+#endif
 
     iter = PyObject_GetIter(iterable);
     if (iter == NULL)

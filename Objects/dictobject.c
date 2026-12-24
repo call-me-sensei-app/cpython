@@ -7506,6 +7506,138 @@ _PyDict_SendEvent(int watcher_bits,
     }
 }
 
+/* Create an immutable shared DICT_KEYS_SPLIT PyDictKeysObject (dk_usable == 0)
+ * for n unique exact-Unicode keys (1 <= n <= SHARED_KEYS_MAX_SIZE).
+ * Returns a new reference (dk_refcnt == 1) on success.
+ * If duplicate keys are detected, sets *has_dup = 1 and returns NULL with no
+ * exception set.  On allocation or hash error, returns NULL with exception set.
+ */
+PyDictKeysObject *
+_PyDict_NewFrozenSplitKeys(PyObject *const *keys, Py_ssize_t n, int *has_dup)
+{
+    if (has_dup != NULL) {
+        *has_dup = 0;
+    }
+    if (n <= 0 || n > SHARED_KEYS_MAX_SIZE) {
+        return NULL;
+    }
+
+    Py_hash_t hashes[SHARED_KEYS_MAX_SIZE];
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyObject *key = keys[i];
+        if (!PyUnicode_CheckExact(key)) {
+            return NULL;
+        }
+        Py_hash_t h = _PyObject_HashFast(key);
+        if (h == -1) {
+            return NULL;
+        }
+        hashes[i] = h;
+    }
+
+    PyInterpreterState *interp = _PyInterpreterState_GET();
+    uint8_t log2_size = estimate_log2_keysize(n);
+    PyDictKeysObject *dk = new_keys_object(interp, log2_size, true);
+    if (dk == NULL) {
+        return NULL;
+    }
+    dk->dk_kind = DICT_KEYS_SPLIT;
+
+    size_t mask = DK_MASK(dk);
+    PyDictUnicodeEntry *entries = DK_UNICODE_ENTRIES(dk);
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyObject *key = keys[i];
+        Py_hash_t hash = hashes[i];
+        size_t pos = (size_t)hash & mask;
+        size_t perturb = (size_t)hash;
+        for (;;) {
+            Py_ssize_t ix = dictkeys_get_index(dk, pos);
+            if (ix == DKIX_EMPTY) {
+                break;
+            }
+            assert(ix >= 0 && ix < i);
+            PyObject *ep_key = entries[ix].me_key;
+            if (ep_key == key ||
+                (unicode_get_hash(ep_key) == hash && unicode_eq(ep_key, key)))
+            {
+                dk->dk_nentries = i;
+                dictkeys_decref(interp, dk, false);
+                if (has_dup != NULL) {
+                    *has_dup = 1;
+                }
+                return NULL;
+            }
+            perturb >>= PERTURB_SHIFT;
+            pos = mask & (pos * 5 + perturb + 1);
+        }
+        dictkeys_set_index(dk, pos, i);
+        entries[i].me_key = Py_NewRef(key);
+        assert(entries[i].me_value == NULL);
+    }
+
+    dk->dk_nentries = n;
+    dk->dk_usable = 0;
+    return dk;
+}
+
+/* Construct a native DICT_KEYS_SPLIT dict sharing an immutable PyDictKeysObject
+ * created by _PyDict_NewFrozenSplitKeys().
+ * Ownership contract: on SUCCESS (non-NULL return), steals the references to
+ * values[0..n-1].  On FAILURE (NULL return), does NOT steal values[0..n-1].
+ */
+PyObject *
+_PyDict_NewFromFrozenSplitKeys(PyDictKeysObject *keys,
+                               PyObject *const *values,
+                               Py_ssize_t n)
+{
+    assert(keys != NULL);
+    assert(keys->dk_kind == DICT_KEYS_SPLIT);
+    assert(keys->dk_usable == 0);
+    assert(keys->dk_nentries == n);
+    assert(n > 0 && n <= SHARED_KEYS_MAX_SIZE);
+
+    PyDictValues *dv = new_values((size_t)n);
+    if (dv == NULL) {
+        return PyErr_NoMemory();
+    }
+    dv->valid = 1;
+    dv->size = (uint8_t)n;
+    uint8_t *order = get_insertion_order_array(dv);
+    bool track = false;
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyObject *v = values[i];
+        dv->values[i] = v;
+        order[i] = (uint8_t)i;
+        if (!track && _PyObject_GC_MAY_BE_TRACKED(v)) {
+            track = true;
+        }
+    }
+
+    PyInterpreterState *interp = _PyInterpreterState_GET();
+    dictkeys_incref(keys);
+    PyObject *mp = new_dict(interp, keys, dv, n, 1);
+    if (mp == NULL) {
+        /* new_dict() already decref'd keys and freed dv without touching
+           dv->values[i], so the caller retains ownership of values[0..n-1]. */
+        return NULL;
+    }
+    if (track && !_PyObject_GC_IS_TRACKED(mp)) {
+        _PyObject_GC_TRACK(mp);
+    }
+    return mp;
+}
+
+void
+_PyDict_FrozenSplitKeysDecRef(PyDictKeysObject *keys)
+{
+    PyInterpreterState *interp = _PyInterpreterState_GET();
+#ifdef Py_GIL_DISABLED
+    dictkeys_decref(interp, keys, true);
+#else
+    dictkeys_decref(interp, keys, false);
+#endif
+}
+
 #ifndef NDEBUG
 static int
 _PyObject_InlineValuesConsistencyCheck(PyObject *obj)

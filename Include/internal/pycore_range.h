@@ -15,6 +15,12 @@ typedef struct {
     long len;
 } _PyRangeIterObject;
 
+/* Hidden internal helper for Python/bltinmodule.c (builtin sum fast path). */
+extern int _PyRange_GetComponents(PyObject *obj,
+                                  PyObject **start,
+                                  PyObject **step,
+                                  PyObject **length);
+
 #ifdef __cplusplus
 }
 #endif

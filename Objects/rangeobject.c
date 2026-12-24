@@ -1287,3 +1287,19 @@ create_failure:
     Py_DECREF(it);
     return NULL;
 }
+
+int
+_PyRange_GetComponents(PyObject *obj,
+                       PyObject **start,
+                       PyObject **step,
+                       PyObject **length)
+{
+    if (!PyRange_Check(obj)) {
+        return 0;
+    }
+    rangeobject *r = (rangeobject *)obj;
+    *start = r->start;
+    *step = r->step;
+    *length = r->length;
+    return 1;
+}

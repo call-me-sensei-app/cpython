@@ -212,6 +212,11 @@ extern PyTypeObject _PyExc_MemoryError;
             }, \
         }, \
         ._main_interpreter = _PyInterpreterState_INIT(runtime._main_interpreter), \
+        .dict_split_ops = { \
+            .new_frozen_split_keys = _PyDict_NewFrozenSplitKeys, \
+            .new_from_frozen_split_keys = _PyDict_NewFromFrozenSplitKeys, \
+            .keys_decref = _PyDict_FrozenSplitKeysDecRef, \
+        }, \
     }
 
 #define _PyInterpreterState_INIT(INTERP) \

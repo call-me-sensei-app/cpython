@@ -2,6 +2,7 @@
 
 #include "Python.h"
 #include "pycore_abstract.h"      // _PyIndex_Check()
+#include "pycore_bitutils.h"      // _Py_bswap64()
 #include "pycore_ceval.h"         // _PyEval_GetBuiltin()
 #include "pycore_critical_section.h"  // _Py_CRITICAL_SECTION_ASSERT_OBJECT_LOCKED()
 #include "pycore_dict.h"          // _PyDictViewObject
@@ -13,6 +14,7 @@
 #include "pycore_object.h"        // _PyObject_GC_TRACK(), _PyDebugAllocatorStats()
 #include "pycore_tuple.h"         // _PyTuple_FromArray()
 #include "pycore_setobject.h"     // _PySet_NextEntry()
+#include <math.h>
 #include <stddef.h>
 
 /*[clinic input]
@@ -2860,6 +2862,865 @@ unsafe_tuple_compare(PyObject *v, PyObject *w, MergeState *ms)
         return PyObject_RichCompareBool(vt->ob_item[i], wt->ob_item[i], Py_LT);
 }
 
+/* -------------------------------------------------------------------------
+ * Fast stable sorting kernels for homogeneous lists (keyfunc == NULL,
+ * n >= LIST_FAST_SORT_THRESHOLD):
+ *   1. Compact int: 1/2/3-pass stable LSD radix sort (11/10/10 bits).
+ *   2. Non-NaN float: 8-bit stable LSD radix sort over order-preserving
+ *      IEEE-754 uint64 keys with -0.0 normalized to +0.0 in the key ONLY
+ *      (preserving original -0.0 / +0.0 PyObject identity and stability).
+ *   3. Latin-1 str: 8-byte big-endian prefix-cached natural Powersort/Timsort.
+ * All three return 1 on success, or 0 to fall back cleanly to Timsort.
+ * ------------------------------------------------------------------------- */
+#define LIST_FAST_SORT_THRESHOLD 128
+
+#if PYLONG_BITS_IN_DIGIT <= 30
+static int
+list_radix_sort_compact_ints(PyObject **items, Py_ssize_t n,
+                             intptr_t min_val, intptr_t max_val)
+{
+    uint64_t span64 = (uint64_t)((int64_t)max_val - (int64_t)min_val);
+    if (span64 == 0) {
+        return 1;
+    }
+    if (span64 >= (1ULL << 31)) {
+        return 0;
+    }
+    uint32_t span = (uint32_t)span64;
+    int npasses = (span < (1U << 11)) ? 1 : ((span < (1U << 21)) ? 2 : 3);
+
+    /* Single allocation holds histograms + key/object ping-pong buffers. */
+    size_t hist_count = (npasses == 1) ? 2048 : ((npasses == 2) ? 3072 : 4096);
+    size_t hist_bytes = hist_count * sizeof(Py_ssize_t);
+    size_t obj_bytes = (size_t)n * sizeof(PyObject *);
+    size_t key_bytes = (size_t)n * sizeof(uint32_t);
+    /* Align key_bytes up to 8 bytes so pointers stay aligned. */
+    size_t key_bytes_aligned = (key_bytes + 7U) & ~(size_t)7U;
+
+    size_t n_obj_bufs = (npasses >= 3) ? 2U : 1U;
+    size_t n_key_bufs = (npasses >= 2) ? 2U : 1U;
+    if ((size_t)n > (SIZE_MAX - hist_bytes - 16U) / (n_obj_bufs * sizeof(PyObject *) + n_key_bufs * sizeof(uint32_t))) {
+        return 0;
+    }
+    size_t total_bytes = hist_bytes + n_obj_bufs * obj_bytes + n_key_bufs * key_bytes_aligned;
+    char *mem = (char *)PyMem_Malloc(total_bytes);
+    if (mem == NULL) {
+        return 0;
+    }
+
+    Py_ssize_t *hist0 = (Py_ssize_t *)mem;
+    Py_ssize_t *hist1 = (npasses >= 2) ? (hist0 + 2048) : NULL;
+    Py_ssize_t *hist2 = (npasses >= 3) ? (hist1 + 1024) : NULL;
+    memset(hist0, 0, hist_bytes);
+
+    char *cursor = mem + hist_bytes;
+    PyObject **objs_b = (PyObject **)cursor;
+    cursor += obj_bytes;
+    PyObject **objs_a = NULL;
+    if (n_obj_bufs == 2U) {
+        objs_a = (PyObject **)cursor;
+        cursor += obj_bytes;
+    }
+    uint32_t *keys_a = (uint32_t *)cursor;
+    cursor += key_bytes_aligned;
+    uint32_t *keys_b = NULL;
+    if (n_key_bufs == 2U) {
+        keys_b = (uint32_t *)cursor;
+    }
+
+    int64_t base = (int64_t)min_val;
+    if (npasses == 1) {
+        for (Py_ssize_t i = 0; i < n; i++) {
+            uint32_t k = (uint32_t)((int64_t)_PyLong_CompactValue((PyLongObject *)items[i]) - base);
+            keys_a[i] = k;
+            hist0[k]++;
+        }
+    }
+    else if (npasses == 2) {
+        for (Py_ssize_t i = 0; i < n; i++) {
+            uint32_t k = (uint32_t)((int64_t)_PyLong_CompactValue((PyLongObject *)items[i]) - base);
+            keys_a[i] = k;
+            hist0[k & 0x7FFU]++;
+            hist1[(k >> 11) & 0x3FFU]++;
+        }
+    }
+    else {
+        for (Py_ssize_t i = 0; i < n; i++) {
+            uint32_t k = (uint32_t)((int64_t)_PyLong_CompactValue((PyLongObject *)items[i]) - base);
+            keys_a[i] = k;
+            hist0[k & 0x7FFU]++;
+            hist1[(k >> 11) & 0x3FFU]++;
+            hist2[(k >> 21) & 0x3FFU]++;
+        }
+    }
+
+    Py_ssize_t *hists[3] = {hist0, hist1, hist2};
+    const int shifts[3] = {0, 11, 21};
+    const uint32_t masks[3] = {0x7FFU, 0x3FFU, 0x3FFU};
+    const Py_ssize_t nbuckets[3] = {2048, 1024, 1024};
+
+    int active[3];
+    int nactive = 0;
+    uint32_t k0 = keys_a[0];
+    for (int p = 0; p < npasses; p++) {
+        uint32_t b0 = (k0 >> shifts[p]) & masks[p];
+        if (hists[p][b0] == n) {
+            continue; /* Constant digit across all elements: skip pass! */
+        }
+        Py_ssize_t sum = 0;
+        Py_ssize_t *h = hists[p];
+        Py_ssize_t nb = nbuckets[p];
+        for (Py_ssize_t b = 0; b < nb; b++) {
+            Py_ssize_t c = h[b];
+            h[b] = sum;
+            sum += c;
+        }
+        active[nactive++] = p;
+    }
+
+    PyObject **src_objs = items;
+    uint32_t *src_keys = keys_a;
+    for (int ai = 0; ai < nactive; ai++) {
+        int p = active[ai];
+        int shift = shifts[p];
+        uint32_t mask = masks[p];
+        Py_ssize_t *h = hists[p];
+        int is_last = (ai == nactive - 1);
+
+        if (is_last && src_objs != items) {
+            /* Final pass scatters directly into items[], no key writeback needed. */
+            for (Py_ssize_t i = 0; i < n; i++) {
+                Py_ssize_t pos = h[(src_keys[i] >> shift) & mask]++;
+                items[pos] = src_objs[i];
+            }
+            src_objs = items;
+        }
+        else {
+            PyObject **dst_objs = (src_objs == objs_b) ? objs_a : objs_b;
+            uint32_t *dst_keys = (src_keys == keys_a) ? keys_b : keys_a;
+            if (is_last) {
+                for (Py_ssize_t i = 0; i < n; i++) {
+                    Py_ssize_t pos = h[(src_keys[i] >> shift) & mask]++;
+                    dst_objs[pos] = src_objs[i];
+                }
+            }
+            else {
+                for (Py_ssize_t i = 0; i < n; i++) {
+                    uint32_t k = src_keys[i];
+                    Py_ssize_t pos = h[(k >> shift) & mask]++;
+                    dst_objs[pos] = src_objs[i];
+                    dst_keys[pos] = k;
+                }
+            }
+            src_objs = dst_objs;
+            src_keys = dst_keys;
+        }
+    }
+
+    if (src_objs != items) {
+        memcpy(items, src_objs, obj_bytes);
+    }
+    PyMem_Free(mem);
+    return 1;
+}
+#endif
+
+static inline uint64_t
+float_to_radix_key(double d)
+{
+    /* Map -0.0 to +0.0 in the sort key ONLY so -0.0 and +0.0 compare equal
+       and preserve exact input relative order in the stable radix sort. */
+    if (d == 0.0) {
+        d = 0.0;
+    }
+    uint64_t bits;
+    memcpy(&bits, &d, sizeof(bits));
+    uint64_t mask = (UINT64_C(0) - (bits >> 63)) | (UINT64_C(1) << 63);
+    return bits ^ mask;
+}
+
+static int
+list_radix_sort_floats(PyObject **items, Py_ssize_t n)
+{
+    const size_t hist_bytes = 8U * 256U * sizeof(Py_ssize_t);
+    size_t obj_bytes = (size_t)n * sizeof(PyObject *);
+    size_t key_bytes = (size_t)n * sizeof(uint64_t);
+    if ((size_t)n > (SIZE_MAX - hist_bytes) / (2U * sizeof(PyObject *) + 2U * sizeof(uint64_t))) {
+        return 0;
+    }
+    size_t total_bytes = hist_bytes + 2U * obj_bytes + 2U * key_bytes;
+    char *mem = (char *)PyMem_Malloc(total_bytes);
+    if (mem == NULL) {
+        return 0;
+    }
+
+    Py_ssize_t *hist_base = (Py_ssize_t *)mem;
+    memset(hist_base, 0, hist_bytes);
+    PyObject **objs_a = (PyObject **)(mem + hist_bytes);
+    PyObject **objs_b = (PyObject **)((char *)objs_a + obj_bytes);
+    uint64_t *keys_a = (uint64_t *)((char *)objs_b + obj_bytes);
+    uint64_t *keys_b = (uint64_t *)((char *)keys_a + key_bytes);
+
+    for (Py_ssize_t i = 0; i < n; i++) {
+        uint64_t k = float_to_radix_key(PyFloat_AS_DOUBLE(items[i]));
+        keys_a[i] = k;
+        hist_base[0 * 256 + (k & 0xFFU)]++;
+        hist_base[1 * 256 + ((k >> 8) & 0xFFU)]++;
+        hist_base[2 * 256 + ((k >> 16) & 0xFFU)]++;
+        hist_base[3 * 256 + ((k >> 24) & 0xFFU)]++;
+        hist_base[4 * 256 + ((k >> 32) & 0xFFU)]++;
+        hist_base[5 * 256 + ((k >> 40) & 0xFFU)]++;
+        hist_base[6 * 256 + ((k >> 48) & 0xFFU)]++;
+        hist_base[7 * 256 + ((k >> 56) & 0xFFU)]++;
+    }
+
+    int active[8];
+    int nactive = 0;
+    uint64_t k0 = keys_a[0];
+    for (int p = 0; p < 8; p++) {
+        Py_ssize_t *h = hist_base + p * 256;
+        uint32_t b0 = (uint32_t)((k0 >> (p * 8)) & 0xFFU);
+        if (h[b0] == n) {
+            continue;
+        }
+        Py_ssize_t sum = 0;
+        for (int b = 0; b < 256; b++) {
+            Py_ssize_t c = h[b];
+            h[b] = sum;
+            sum += c;
+        }
+        active[nactive++] = p;
+    }
+
+    PyObject **src_objs = items;
+    uint64_t *src_keys = keys_a;
+    for (int ai = 0; ai < nactive; ai++) {
+        int p = active[ai];
+        int shift = p * 8;
+        Py_ssize_t *h = hist_base + p * 256;
+        int is_last = (ai == nactive - 1);
+
+        if (is_last && src_objs != items) {
+            for (Py_ssize_t i = 0; i < n; i++) {
+                Py_ssize_t pos = h[(src_keys[i] >> shift) & 0xFFU]++;
+                items[pos] = src_objs[i];
+            }
+            src_objs = items;
+        }
+        else {
+            PyObject **dst_objs = (src_objs == objs_b) ? objs_a : objs_b;
+            uint64_t *dst_keys = (src_keys == keys_a) ? keys_b : keys_a;
+            if (is_last) {
+                for (Py_ssize_t i = 0; i < n; i++) {
+                    Py_ssize_t pos = h[(src_keys[i] >> shift) & 0xFFU]++;
+                    dst_objs[pos] = src_objs[i];
+                }
+            }
+            else {
+                for (Py_ssize_t i = 0; i < n; i++) {
+                    uint64_t k = src_keys[i];
+                    Py_ssize_t pos = h[(k >> shift) & 0xFFU]++;
+                    dst_objs[pos] = src_objs[i];
+                    dst_keys[pos] = k;
+                }
+            }
+            src_objs = dst_objs;
+            src_keys = dst_keys;
+        }
+    }
+
+    if (src_objs != items) {
+        memcpy(items, src_objs, obj_bytes);
+    }
+    PyMem_Free(mem);
+    return 1;
+}
+
+static inline uint64_t
+latin1_load_prefix_be64(PyObject *obj)
+{
+    Py_ssize_t len = PyUnicode_GET_LENGTH(obj);
+    const Py_UCS1 *data = PyUnicode_1BYTE_DATA(obj);
+    uint64_t w;
+    if (len >= 8) {
+        memcpy(&w, data, 8);
+    }
+    else {
+        w = 0;
+        if (len > 0) {
+            memcpy(&w, data, (size_t)len);
+        }
+    }
+#if PY_LITTLE_ENDIAN
+    return _Py_bswap64(w);
+#else
+    return w;
+#endif
+}
+
+/* Compare two Latin-1 strings known to have identical 8-byte big-endian prefix. */
+static inline int
+latin1_eqprefix_lt(PyObject *v, PyObject *w)
+{
+    Py_ssize_t vlen = PyUnicode_GET_LENGTH(v);
+    Py_ssize_t wlen = PyUnicode_GET_LENGTH(w);
+    Py_ssize_t len = Py_MIN(vlen, wlen);
+    const Py_UCS1 *vd = PyUnicode_1BYTE_DATA(v);
+    const Py_UCS1 *wd = PyUnicode_1BYTE_DATA(w);
+    int res;
+    if (len >= 8) {
+        /* Prefix equality already proved bytes 0..7 are identical. */
+        res = memcmp(vd + 8, wd + 8, (size_t)(len - 8));
+    }
+    else {
+        res = memcmp(vd, wd, (size_t)len);
+    }
+    return res != 0 ? (res < 0) : (vlen < wlen);
+}
+
+static void
+str_obj_binarysort(PyObject **a, Py_ssize_t n, Py_ssize_t ok)
+{
+    if (ok == 0) {
+        ok = 1;
+    }
+    for (; ok < n; ++ok) {
+        Py_ssize_t L = 0;
+        Py_ssize_t R = ok;
+        PyObject *pivot = a[ok];
+        do {
+            Py_ssize_t M = (L + R) >> 1;
+            if (latin1_eqprefix_lt(pivot, a[M])) {
+                R = M;
+            }
+            else {
+                L = M + 1;
+            }
+        } while (L < R);
+        for (Py_ssize_t M = ok; M > L; --M) {
+            a[M] = a[M - 1];
+        }
+        a[L] = pivot;
+    }
+}
+
+static Py_ssize_t
+str_obj_count_run(PyObject **lo, Py_ssize_t nremaining)
+{
+    if (nremaining <= 1) {
+        return nremaining;
+    }
+    Py_ssize_t n;
+    if (latin1_eqprefix_lt(lo[1], lo[0])) {
+        n = 2;
+        while (n < nremaining && latin1_eqprefix_lt(lo[n], lo[n - 1])) {
+            n++;
+        }
+        reverse_slice(lo, lo + n);
+    }
+    else {
+        n = 2;
+        while (n < nremaining && !latin1_eqprefix_lt(lo[n], lo[n - 1])) {
+            n++;
+        }
+    }
+    return n;
+}
+
+static Py_ssize_t
+str_obj_gallop_left(PyObject *key, PyObject **a, Py_ssize_t n, Py_ssize_t hint)
+{
+    Py_ssize_t ofs = 1;
+    Py_ssize_t lastofs = 0;
+    a += hint;
+    if (latin1_eqprefix_lt(*a, key)) {
+        const Py_ssize_t maxofs = n - hint;
+        while (ofs < maxofs && latin1_eqprefix_lt(a[ofs], key)) {
+            lastofs = ofs;
+            ofs = (ofs << 1) + 1;
+        }
+        if (ofs > maxofs) ofs = maxofs;
+        lastofs += hint;
+        ofs += hint;
+    }
+    else {
+        const Py_ssize_t maxofs = hint + 1;
+        while (ofs < maxofs && !latin1_eqprefix_lt(*(a - ofs), key)) {
+            lastofs = ofs;
+            ofs = (ofs << 1) + 1;
+        }
+        if (ofs > maxofs) ofs = maxofs;
+        Py_ssize_t k = lastofs;
+        lastofs = hint - ofs;
+        ofs = hint - k;
+    }
+    a -= hint;
+    ++lastofs;
+    while (lastofs < ofs) {
+        Py_ssize_t m = lastofs + ((ofs - lastofs) >> 1);
+        if (latin1_eqprefix_lt(a[m], key)) {
+            lastofs = m + 1;
+        }
+        else {
+            ofs = m;
+        }
+    }
+    return ofs;
+}
+
+static Py_ssize_t
+str_obj_gallop_right(PyObject *key, PyObject **a, Py_ssize_t n, Py_ssize_t hint)
+{
+    Py_ssize_t ofs = 1;
+    Py_ssize_t lastofs = 0;
+    a += hint;
+    if (latin1_eqprefix_lt(key, *a)) {
+        const Py_ssize_t maxofs = hint + 1;
+        while (ofs < maxofs && latin1_eqprefix_lt(key, *(a - ofs))) {
+            lastofs = ofs;
+            ofs = (ofs << 1) + 1;
+        }
+        if (ofs > maxofs) ofs = maxofs;
+        Py_ssize_t k = lastofs;
+        lastofs = hint - ofs;
+        ofs = hint - k;
+    }
+    else {
+        const Py_ssize_t maxofs = n - hint;
+        while (ofs < maxofs && !latin1_eqprefix_lt(key, a[ofs])) {
+            lastofs = ofs;
+            ofs = (ofs << 1) + 1;
+        }
+        if (ofs > maxofs) ofs = maxofs;
+        lastofs += hint;
+        ofs += hint;
+    }
+    a -= hint;
+    ++lastofs;
+    while (lastofs < ofs) {
+        Py_ssize_t m = lastofs + ((ofs - lastofs) >> 1);
+        if (latin1_eqprefix_lt(key, a[m])) {
+            ofs = m;
+        }
+        else {
+            lastofs = m + 1;
+        }
+    }
+    return ofs;
+}
+
+static void
+str_obj_merge_runs(PyObject **base_a, Py_ssize_t na,
+                   PyObject **base_b, Py_ssize_t nb,
+                   PyObject **tmp, Py_ssize_t *min_gallop_ptr)
+{
+    Py_ssize_t k = str_obj_gallop_right(*base_b, base_a, na, 0);
+    base_a += k;
+    na -= k;
+    if (na == 0) {
+        return;
+    }
+    nb = str_obj_gallop_left(base_a[na - 1], base_b, nb, nb - 1);
+    if (nb == 0) {
+        return;
+    }
+
+    Py_ssize_t min_gallop = *min_gallop_ptr;
+    if (na <= nb) {
+        memcpy(tmp, base_a, (size_t)na * sizeof(PyObject *));
+        PyObject **pa = tmp;
+        PyObject **pb = base_b;
+        PyObject **dest = base_a;
+
+        *dest++ = *pb++;
+        --nb;
+        if (nb == 0) {
+            memcpy(dest, pa, (size_t)na * sizeof(PyObject *));
+            return;
+        }
+        if (na == 1) {
+            memmove(dest, pb, (size_t)nb * sizeof(PyObject *));
+            dest[nb] = *pa;
+            return;
+        }
+
+        for (;;) {
+            Py_ssize_t acount = 0, bcount = 0;
+            for (;;) {
+                if (latin1_eqprefix_lt(*pb, *pa)) {
+                    *dest++ = *pb++;
+                    ++bcount;
+                    acount = 0;
+                    if (--nb == 0) {
+                        memcpy(dest, pa, (size_t)na * sizeof(PyObject *));
+                        *min_gallop_ptr = min_gallop;
+                        return;
+                    }
+                    if (bcount >= min_gallop) break;
+                }
+                else {
+                    *dest++ = *pa++;
+                    ++acount;
+                    bcount = 0;
+                    if (--na == 1) {
+                        memmove(dest, pb, (size_t)nb * sizeof(PyObject *));
+                        dest[nb] = *pa;
+                        *min_gallop_ptr = min_gallop;
+                        return;
+                    }
+                    if (acount >= min_gallop) break;
+                }
+            }
+            ++min_gallop;
+            do {
+                min_gallop -= min_gallop > 1;
+                k = str_obj_gallop_right(*pb, pa, na, 0);
+                acount = k;
+                if (k) {
+                    memcpy(dest, pa, (size_t)k * sizeof(PyObject *));
+                    dest += k;
+                    pa += k;
+                    na -= k;
+                    if (na == 1) {
+                        memmove(dest, pb, (size_t)nb * sizeof(PyObject *));
+                        dest[nb] = *pa;
+                        *min_gallop_ptr = min_gallop;
+                        return;
+                    }
+                    if (na == 0) {
+                        *min_gallop_ptr = min_gallop;
+                        return;
+                    }
+                }
+                *dest++ = *pb++;
+                if (--nb == 0) {
+                    memcpy(dest, pa, (size_t)na * sizeof(PyObject *));
+                    *min_gallop_ptr = min_gallop;
+                    return;
+                }
+                k = str_obj_gallop_left(*pa, pb, nb, 0);
+                bcount = k;
+                if (k) {
+                    memmove(dest, pb, (size_t)k * sizeof(PyObject *));
+                    dest += k;
+                    pb += k;
+                    nb -= k;
+                    if (nb == 0) {
+                        memcpy(dest, pa, (size_t)na * sizeof(PyObject *));
+                        *min_gallop_ptr = min_gallop;
+                        return;
+                    }
+                }
+                *dest++ = *pa++;
+                if (--na == 1) {
+                    memmove(dest, pb, (size_t)nb * sizeof(PyObject *));
+                    dest[nb] = *pa;
+                    *min_gallop_ptr = min_gallop;
+                    return;
+                }
+            } while (acount >= MIN_GALLOP || bcount >= MIN_GALLOP);
+            ++min_gallop;
+        }
+    }
+    else {
+        memcpy(tmp, base_b, (size_t)nb * sizeof(PyObject *));
+        PyObject **pa = base_a + na - 1;
+        PyObject **pb = tmp + nb - 1;
+        PyObject **dest = base_b + nb - 1;
+
+        *dest-- = *pa--;
+        --na;
+        if (na == 0) {
+            memcpy(dest - (nb - 1), tmp, (size_t)nb * sizeof(PyObject *));
+            return;
+        }
+        if (nb == 1) {
+            dest -= na;
+            pa -= na;
+            memmove(dest + 1, pa + 1, (size_t)na * sizeof(PyObject *));
+            dest[0] = *pb;
+            return;
+        }
+
+        for (;;) {
+            Py_ssize_t acount = 0, bcount = 0;
+            for (;;) {
+                if (latin1_eqprefix_lt(*pb, *pa)) {
+                    *dest-- = *pa--;
+                    ++acount;
+                    bcount = 0;
+                    if (--na == 0) {
+                        memcpy(dest - (nb - 1), tmp, (size_t)nb * sizeof(PyObject *));
+                        *min_gallop_ptr = min_gallop;
+                        return;
+                    }
+                    if (acount >= min_gallop) break;
+                }
+                else {
+                    *dest-- = *pb--;
+                    ++bcount;
+                    acount = 0;
+                    if (--nb == 1) {
+                        dest -= na;
+                        pa -= na;
+                        memmove(dest + 1, pa + 1, (size_t)na * sizeof(PyObject *));
+                        dest[0] = *pb;
+                        *min_gallop_ptr = min_gallop;
+                        return;
+                    }
+                    if (bcount >= min_gallop) break;
+                }
+            }
+            ++min_gallop;
+            do {
+                min_gallop -= min_gallop > 1;
+                k = na - str_obj_gallop_right(*pb, base_a, na, na - 1);
+                acount = k;
+                if (k) {
+                    dest -= k;
+                    pa -= k;
+                    memmove(dest + 1, pa + 1, (size_t)k * sizeof(PyObject *));
+                    na -= k;
+                    if (na == 0) {
+                        memcpy(dest - (nb - 1), tmp, (size_t)nb * sizeof(PyObject *));
+                        *min_gallop_ptr = min_gallop;
+                        return;
+                    }
+                }
+                *dest-- = *pb--;
+                if (--nb == 1) {
+                    dest -= na;
+                    pa -= na;
+                    memmove(dest + 1, pa + 1, (size_t)na * sizeof(PyObject *));
+                    dest[0] = *pb;
+                    *min_gallop_ptr = min_gallop;
+                    return;
+                }
+                k = nb - str_obj_gallop_left(*pa, tmp, nb, nb - 1);
+                bcount = k;
+                if (k) {
+                    dest -= k;
+                    pb -= k;
+                    memcpy(dest + 1, pb + 1, (size_t)k * sizeof(PyObject *));
+                    nb -= k;
+                    if (nb == 1) {
+                        dest -= na;
+                        pa -= na;
+                        memmove(dest + 1, pa + 1, (size_t)na * sizeof(PyObject *));
+                        dest[0] = *pb;
+                        *min_gallop_ptr = min_gallop;
+                        return;
+                    }
+                    if (nb == 0) {
+                        *min_gallop_ptr = min_gallop;
+                        return;
+                    }
+                }
+                *dest-- = *pa--;
+                if (--na == 0) {
+                    memcpy(dest - (nb - 1), tmp, (size_t)nb * sizeof(PyObject *));
+                    *min_gallop_ptr = min_gallop;
+                    return;
+                }
+            } while (acount >= MIN_GALLOP || bcount >= MIN_GALLOP);
+            ++min_gallop;
+        }
+    }
+}
+
+static void
+str_sort_equal_prefix_group(PyObject **arr, Py_ssize_t n, PyObject **tmp)
+{
+    if (n <= 32) {
+        Py_ssize_t run = str_obj_count_run(arr, n);
+        if (run < n) {
+            str_obj_binarysort(arr, n, run);
+        }
+        return;
+    }
+
+    struct {
+        PyObject **base;
+        Py_ssize_t len;
+        int power;
+    } pending[MAX_MERGE_PENDING];
+    int npending = 0;
+    Py_ssize_t min_gallop = MIN_GALLOP;
+    Py_ssize_t minrun = merge_compute_minrun(n);
+    PyObject **cur = arr;
+    Py_ssize_t nremaining = n;
+
+    do {
+        Py_ssize_t run = str_obj_count_run(cur, nremaining);
+        if (run < minrun) {
+            Py_ssize_t force = nremaining <= minrun ? nremaining : minrun;
+            str_obj_binarysort(cur, force, run);
+            run = force;
+        }
+        if (npending > 0) {
+            Py_ssize_t s1 = pending[npending - 1].base - arr;
+            Py_ssize_t n1 = pending[npending - 1].len;
+            int power = powerloop(s1, n1, run, n);
+            while (npending > 1 && pending[npending - 2].power > power) {
+                int idx = npending - 2;
+                str_obj_merge_runs(pending[idx].base, pending[idx].len,
+                                   pending[idx + 1].base, pending[idx + 1].len,
+                                   tmp, &min_gallop);
+                pending[idx].len += pending[idx + 1].len;
+                --npending;
+            }
+            pending[npending - 1].power = power;
+        }
+        assert(npending < MAX_MERGE_PENDING);
+        pending[npending].base = cur;
+        pending[npending].len = run;
+        pending[npending].power = 0;
+        ++npending;
+        cur += run;
+        nremaining -= run;
+    } while (nremaining > 0);
+
+    while (npending > 1) {
+        int idx = npending - 2;
+        if (idx > 0 && pending[idx - 1].len < pending[idx + 1].len) {
+            --idx;
+        }
+        str_obj_merge_runs(pending[idx].base, pending[idx].len,
+                           pending[idx + 1].base, pending[idx + 1].len,
+                           tmp, &min_gallop);
+        pending[idx].len += pending[idx + 1].len;
+        if (idx == npending - 3) {
+            pending[idx + 1] = pending[idx + 2];
+        }
+        --npending;
+    }
+}
+
+/* Stable O(N) 8-byte big-endian prefix radix sort + equal-prefix Powersort
+ * refinement for homogeneous Latin-1 string lists.
+ * Proof of exactness & stability:
+ *   prefix(a) < prefix(b) => a < b for all Latin-1 strings (incl. NUL & empty).
+ *   Stable LSD radix sort on prefix places all distinct-prefix strings into
+ *   exact final order while preserving relative order inside equal-prefix runs;
+ *   each equal-prefix run (len >= 2) is then stably refined by full comparison.
+ */
+static int
+list_sort_latin1_prefix(PyObject **items, Py_ssize_t n)
+{
+    const size_t hist_bytes = 8U * 256U * sizeof(Py_ssize_t);
+    size_t obj_bytes = (size_t)n * sizeof(PyObject *);
+    size_t key_bytes = (size_t)n * sizeof(uint64_t);
+    if ((size_t)n > (SIZE_MAX - hist_bytes) / (2U * sizeof(PyObject *) + 2U * sizeof(uint64_t))) {
+        return 0;
+    }
+    size_t total_bytes = hist_bytes + 2U * obj_bytes + 2U * key_bytes;
+    char *mem = (char *)PyMem_Malloc(total_bytes);
+    if (mem == NULL) {
+        return 0;
+    }
+
+    Py_ssize_t *hist_base = (Py_ssize_t *)mem;
+    memset(hist_base, 0, hist_bytes);
+    PyObject **objs_a = (PyObject **)(mem + hist_bytes);
+    PyObject **objs_b = (PyObject **)((char *)objs_a + obj_bytes);
+    uint64_t *keys_a = (uint64_t *)((char *)objs_b + obj_bytes);
+    uint64_t *keys_b = (uint64_t *)((char *)keys_a + key_bytes);
+
+    int sorted = 1;
+    uint64_t prev_p = 0;
+    for (Py_ssize_t i = 0; i < n; i++) {
+        uint64_t k = latin1_load_prefix_be64(items[i]);
+        keys_a[i] = k;
+        if (i > 0 && sorted) {
+            if (k < prev_p || (k == prev_p && latin1_eqprefix_lt(items[i], items[i - 1]))) {
+                sorted = 0;
+            }
+        }
+        prev_p = k;
+        hist_base[0 * 256 + (k & 0xFFU)]++;
+        hist_base[1 * 256 + ((k >> 8) & 0xFFU)]++;
+        hist_base[2 * 256 + ((k >> 16) & 0xFFU)]++;
+        hist_base[3 * 256 + ((k >> 24) & 0xFFU)]++;
+        hist_base[4 * 256 + ((k >> 32) & 0xFFU)]++;
+        hist_base[5 * 256 + ((k >> 40) & 0xFFU)]++;
+        hist_base[6 * 256 + ((k >> 48) & 0xFFU)]++;
+        hist_base[7 * 256 + ((k >> 56) & 0xFFU)]++;
+    }
+    if (sorted) {
+        PyMem_Free(mem);
+        return 1;
+    }
+
+    int active[8];
+    int nactive = 0;
+    uint64_t k0 = keys_a[0];
+    for (int p = 0; p < 8; p++) {
+        Py_ssize_t *h = hist_base + p * 256;
+        uint32_t b0 = (uint32_t)((k0 >> (p * 8)) & 0xFFU);
+        if (h[b0] == n) {
+            continue;
+        }
+        Py_ssize_t sum = 0;
+        for (int b = 0; b < 256; b++) {
+            Py_ssize_t c = h[b];
+            h[b] = sum;
+            sum += c;
+        }
+        active[nactive++] = p;
+    }
+
+    if (nactive == 0) {
+        /* All strings share the exact same 8-byte prefix: sort directly using
+           objs_a as merge scratch buffer. */
+        str_sort_equal_prefix_group(items, n, objs_a);
+        PyMem_Free(mem);
+        return 1;
+    }
+
+    PyObject **src_objs = items;
+    uint64_t *src_keys = keys_a;
+    for (int ai = 0; ai < nactive; ai++) {
+        int p = active[ai];
+        int shift = p * 8;
+        Py_ssize_t *h = hist_base + p * 256;
+        int is_last = (ai == nactive - 1);
+        PyObject **dst_objs = (is_last && src_objs != items)
+            ? items
+            : ((src_objs == objs_b) ? objs_a : objs_b);
+        uint64_t *dst_keys = (src_keys == keys_a) ? keys_b : keys_a;
+        for (Py_ssize_t i = 0; i < n; i++) {
+            uint64_t k = src_keys[i];
+            Py_ssize_t pos = h[(k >> shift) & 0xFFU]++;
+            dst_objs[pos] = src_objs[i];
+            dst_keys[pos] = k;
+        }
+        src_objs = dst_objs;
+        src_keys = dst_keys;
+    }
+
+    if (src_objs != items) {
+        memcpy(items, src_objs, obj_bytes);
+    }
+
+    /* Refine any contiguous runs with identical 8-byte prefixes (objs_a is free scratch). */
+    Py_ssize_t g = 0;
+    while (g < n) {
+        uint64_t gp = src_keys[g];
+        Py_ssize_t g_end = g + 1;
+        while (g_end < n && src_keys[g_end] == gp) {
+            g_end++;
+        }
+        Py_ssize_t glen = g_end - g;
+        if (glen > 1) {
+            str_sort_equal_prefix_group(items + g, glen, objs_a);
+        }
+        g = g_end;
+    }
+
+    PyMem_Free(mem);
+    return 1;
+}
+
 /* An adaptive, stable, natural mergesort.  See listsort.txt.
  * Returns Py_None on success, NULL on error.  Even in case of error, the
  * list will be some permutation of its input state (nothing is lost or
@@ -2949,6 +3810,11 @@ list_sort_impl(PyListObject *self, PyObject *keyfunc, int reverse)
     }
 
 
+    int list_is_sorted = 0;
+    int fast_sort_kind = 0; /* 1=compact int, 2=non-NaN float, 3=latin1 str */
+    intptr_t fast_int_min = 0;
+    intptr_t fast_int_max = 0;
+
     /* The pre-sort check: here's where we decide which compare function to use.
      * How much optimization is safe? We test for homogeneity with respect to
      * several properties that are expensive to check at compare-time, and
@@ -2965,6 +3831,10 @@ list_sort_impl(PyListObject *self, PyObject *keyfunc, int reverse)
         int keys_are_all_same_type = 1;
         int strings_are_latin = 1;
         int ints_are_bounded = 1;
+        int floats_have_nan = 0;
+        int track_order = (keyfunc == NULL && !keys_are_in_tuples);
+        intptr_t prev_int = 0;
+        double prev_flt = 0.0;
 
         /* Prove that assumption by checking every key. */
         for (i=0; i < saved_ob_size; i++) {
@@ -2985,6 +3855,7 @@ list_sort_impl(PyListObject *self, PyObject *keyfunc, int reverse)
 
             if (!Py_IS_TYPE(key, key_type)) {
                 keys_are_all_same_type = 0;
+                list_is_sorted = 0;
                 /* If keys are in tuple we must loop over the whole list to make
                    sure all items are tuples */
                 if (!keys_are_in_tuples) {
@@ -2993,32 +3864,82 @@ list_sort_impl(PyListObject *self, PyObject *keyfunc, int reverse)
             }
 
             if (keys_are_all_same_type) {
-                if (key_type == &PyLong_Type &&
-                    ints_are_bounded &&
-                    !_PyLong_IsCompact((PyLongObject *)key)) {
-
-                    ints_are_bounded = 0;
+                if (key_type == &PyLong_Type) {
+                    if (ints_are_bounded) {
+                        if (!_PyLong_IsCompact((PyLongObject *)key)) {
+                            ints_are_bounded = 0;
+                            list_is_sorted = 0;
+                        }
+                        else if (track_order) {
+                            intptr_t v = _PyLong_CompactValue((PyLongObject *)key);
+                            if (i == 0) {
+                                fast_int_min = fast_int_max = prev_int = v;
+                                list_is_sorted = 1;
+                            }
+                            else {
+                                if (v < fast_int_min) fast_int_min = v;
+                                if (v > fast_int_max) fast_int_max = v;
+                                if (list_is_sorted) {
+                                    if (!reverse ? (v < prev_int) : (v > prev_int)) {
+                                        list_is_sorted = 0;
+                                    }
+                                }
+                                prev_int = v;
+                            }
+                        }
+                    }
+                }
+                else if (key_type == &PyFloat_Type) {
+                    if (track_order && !floats_have_nan) {
+                        double d = PyFloat_AS_DOUBLE(key);
+                        if (isnan(d)) {
+                            floats_have_nan = 1;
+                            list_is_sorted = 0;
+                        }
+                        else if (i == 0) {
+                            prev_flt = d;
+                            list_is_sorted = 1;
+                        }
+                        else {
+                            if (list_is_sorted) {
+                                if (!reverse ? (d < prev_flt) : (d > prev_flt)) {
+                                    list_is_sorted = 0;
+                                }
+                            }
+                            prev_flt = d;
+                        }
+                    }
                 }
                 else if (key_type == &PyUnicode_Type &&
                          strings_are_latin &&
                          PyUnicode_KIND(key) != PyUnicode_1BYTE_KIND) {
 
-                        strings_are_latin = 0;
-                    }
+                    strings_are_latin = 0;
                 }
             }
+        }
 
         /* Choose the best compare, given what we now know about the keys. */
         if (keys_are_all_same_type) {
 
             if (key_type == &PyUnicode_Type && strings_are_latin) {
                 ms.key_compare = unsafe_latin_compare;
+                if (track_order && saved_ob_size >= LIST_FAST_SORT_THRESHOLD) {
+                    fast_sort_kind = 3;
+                }
             }
             else if (key_type == &PyLong_Type && ints_are_bounded) {
                 ms.key_compare = unsafe_long_compare;
+                if (track_order && saved_ob_size >= LIST_FAST_SORT_THRESHOLD) {
+                    fast_sort_kind = 1;
+                }
             }
             else if (key_type == &PyFloat_Type) {
                 ms.key_compare = unsafe_float_compare;
+                if (track_order && !floats_have_nan &&
+                    saved_ob_size >= LIST_FAST_SORT_THRESHOLD) {
+                    fast_sort_kind = 2;
+                }
             }
             else if ((ms.key_richcompare = key_type->tp_richcompare) != NULL) {
                 ms.key_compare = unsafe_object_compare;
@@ -3046,6 +3967,13 @@ list_sort_impl(PyListObject *self, PyObject *keyfunc, int reverse)
     }
     /* End of pre-sort check: ms is now set properly! */
 
+    /* If pre-sort scan already proved target-direction order (no NaN,
+       keyfunc == NULL), skip both reversals and sorting completely! */
+    if (list_is_sorted) {
+        result = Py_None;
+        goto keyfunc_fail;
+    }
+
     merge_init(&ms, saved_ob_size, keys != NULL, &lo);
 
     nremaining = saved_ob_size;
@@ -3058,6 +3986,26 @@ list_sort_impl(PyListObject *self, PyObject *keyfunc, int reverse)
         if (keys != NULL)
             reverse_slice(&keys[0], &keys[saved_ob_size]);
         reverse_slice(&saved_ob_item[0], &saved_ob_item[saved_ob_size]);
+    }
+
+    if (fast_sort_kind != 0) {
+        int fast_done = 0;
+#if PYLONG_BITS_IN_DIGIT <= 30
+        if (fast_sort_kind == 1) {
+            fast_done = list_radix_sort_compact_ints(
+                saved_ob_item, saved_ob_size, fast_int_min, fast_int_max);
+        }
+        else
+#endif
+        if (fast_sort_kind == 2) {
+            fast_done = list_radix_sort_floats(saved_ob_item, saved_ob_size);
+        }
+        else if (fast_sort_kind == 3) {
+            fast_done = list_sort_latin1_prefix(saved_ob_item, saved_ob_size);
+        }
+        if (fast_done) {
+            goto succeed;
+        }
     }
 
     /* March over the array once, left to right, finding natural runs,

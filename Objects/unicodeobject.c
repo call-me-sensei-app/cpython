@@ -9927,6 +9927,35 @@ PyUnicode_Join(PyObject *separator, PyObject *seq)
     return res;
 }
 
+static inline unsigned char *
+unicode_join_copy_ucs1(unsigned char *dst, const unsigned char *src, Py_ssize_t len)
+{
+    if (len <= 8) {
+        if (len == 0) {
+            return dst;
+        }
+        if (len >= 4) {
+            memcpy(dst, src, 4);
+            memcpy(dst + len - 4, src + len - 4, 4);
+        }
+        else if (len >= 2) {
+            memcpy(dst, src, 2);
+            dst[len - 1] = src[len - 1];
+        }
+        else {
+            dst[0] = src[0];
+        }
+        return dst + len;
+    }
+    if (len <= 16) {
+        memcpy(dst, src, 8);
+        memcpy(dst + len - 8, src + len - 8, 8);
+        return dst + len;
+    }
+    memcpy(dst, src, (size_t)len);
+    return dst + len;
+}
+
 PyObject *
 _PyUnicode_JoinArray(PyObject *separator, PyObject *const *items, Py_ssize_t seqlen)
 {
@@ -10041,24 +10070,82 @@ _PyUnicode_JoinArray(PyObject *separator, PyObject *const *items, Py_ssize_t seq
     }
 #endif
     if (use_memcpy) {
-        for (i = 0; i < seqlen; ++i) {
-            Py_ssize_t itemlen;
-            item = items[i];
-
-            /* Copy item, and maybe the separator. */
-            if (i && seplen != 0) {
-                memcpy(res_data,
-                          sep_data,
-                          kind * seplen);
-                res_data += kind * seplen;
-            }
-
-            itemlen = PyUnicode_GET_LENGTH(item);
+        if (kind == 1) {
+            item = items[0];
+            Py_ssize_t itemlen = PyUnicode_GET_LENGTH(item);
             if (itemlen != 0) {
-                memcpy(res_data,
-                          PyUnicode_DATA(item),
-                          kind * itemlen);
-                res_data += kind * itemlen;
+                res_data = unicode_join_copy_ucs1(
+                    res_data, PyUnicode_1BYTE_DATA(item), itemlen);
+            }
+            if (seplen == 0) {
+                for (i = 1; i < seqlen; ++i) {
+                    item = items[i];
+                    itemlen = PyUnicode_GET_LENGTH(item);
+                    if (itemlen != 0) {
+                        res_data = unicode_join_copy_ucs1(
+                            res_data, PyUnicode_1BYTE_DATA(item), itemlen);
+                    }
+                }
+            }
+            else if (seplen == 1) {
+                unsigned char sep0 = sep_data[0];
+                for (i = 1; i < seqlen; ++i) {
+                    *res_data++ = sep0;
+                    item = items[i];
+                    itemlen = PyUnicode_GET_LENGTH(item);
+                    if (itemlen != 0) {
+                        res_data = unicode_join_copy_ucs1(
+                            res_data, PyUnicode_1BYTE_DATA(item), itemlen);
+                    }
+                }
+            }
+            else if (seplen == 2) {
+                unsigned char sep0 = sep_data[0];
+                unsigned char sep1 = sep_data[1];
+                for (i = 1; i < seqlen; ++i) {
+                    res_data[0] = sep0;
+                    res_data[1] = sep1;
+                    res_data += 2;
+                    item = items[i];
+                    itemlen = PyUnicode_GET_LENGTH(item);
+                    if (itemlen != 0) {
+                        res_data = unicode_join_copy_ucs1(
+                            res_data, PyUnicode_1BYTE_DATA(item), itemlen);
+                    }
+                }
+            }
+            else {
+                for (i = 1; i < seqlen; ++i) {
+                    res_data = unicode_join_copy_ucs1(res_data, sep_data, seplen);
+                    item = items[i];
+                    itemlen = PyUnicode_GET_LENGTH(item);
+                    if (itemlen != 0) {
+                        res_data = unicode_join_copy_ucs1(
+                            res_data, PyUnicode_1BYTE_DATA(item), itemlen);
+                    }
+                }
+            }
+        }
+        else {
+            for (i = 0; i < seqlen; ++i) {
+                Py_ssize_t itemlen;
+                item = items[i];
+
+                /* Copy item, and maybe the separator. */
+                if (i && seplen != 0) {
+                    memcpy(res_data,
+                              sep_data,
+                              kind * seplen);
+                    res_data += kind * seplen;
+                }
+
+                itemlen = PyUnicode_GET_LENGTH(item);
+                if (itemlen != 0) {
+                    memcpy(res_data,
+                              PyUnicode_DATA(item),
+                              kind * itemlen);
+                    res_data += kind * itemlen;
+                }
             }
         }
         assert(res_data == PyUnicode_1BYTE_DATA(res)

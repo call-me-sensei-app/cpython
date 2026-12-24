@@ -379,6 +379,138 @@ STRINGLIB(utf8_encoder)(_PyBytesWriter *writer,
         return NULL;
 
     for (i = 0; i < size;) {
+#if STRINGLIB_SIZEOF_CHAR == 1 && defined(STRINGLIB_SIMD_NEON)
+        if (data[i] < 0x80 && size - i >= 16) {
+            while (size - i >= 16) {
+                uint8x16_t v = vld1q_u8((const uint8_t *)(data + i));
+                if (vmaxvq_u8(v) >= 0x80) {
+                    uint8x16_t non_ascii = vcgeq_u8(v, vdupq_n_u8(0x80));
+                    uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(non_ascii), 4);
+                    uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
+                    int k = __builtin_ctzll(mask) >> 2;
+                    for (int j = 0; j < k; j++) {
+                        p[j] = (char)data[i + j];
+                    }
+                    i += k;
+                    p += k;
+                    break;
+                }
+                vst1q_u8((uint8_t *)p, v);
+                i += 16;
+                p += 16;
+            }
+            if (i >= size) {
+                break;
+            }
+        }
+#elif STRINGLIB_SIZEOF_CHAR == 1 && defined(STRINGLIB_SIMD_SSE2)
+        if (data[i] < 0x80 && size - i >= 16) {
+            while (size - i >= 16) {
+                __m128i v = _mm_loadu_si128((const __m128i *)(data + i));
+                int mask = _mm_movemask_epi8(v);
+                if (mask != 0) {
+#  ifdef _MSC_VER
+                    unsigned long k_ul;
+                    _BitScanForward(&k_ul, (unsigned long)mask);
+                    int k = (int)k_ul;
+#  else
+                    int k = __builtin_ctz((unsigned int)mask);
+#  endif
+                    for (int j = 0; j < k; j++) {
+                        p[j] = (char)data[i + j];
+                    }
+                    i += k;
+                    p += k;
+                    break;
+                }
+                _mm_storeu_si128((__m128i *)p, v);
+                i += 16;
+                p += 16;
+            }
+            if (i >= size) {
+                break;
+            }
+        }
+#elif STRINGLIB_SIZEOF_CHAR == 2 && defined(STRINGLIB_SIMD_NEON)
+        if (data[i] < 0x80 && size - i >= 16) {
+            while (size - i >= 16) {
+                uint16x8_t v0 = vld1q_u16((const uint16_t *)(data + i));
+                uint16x8_t v1 = vld1q_u16((const uint16_t *)(data + i + 8));
+                uint16x8_t vor = vorrq_u16(v0, v1);
+                if (vmaxvq_u16(vor) >= 0x80) {
+                    uint16x8_t non0 = vcgeq_u16(v0, vdupq_n_u16(0x80));
+                    uint64_t m0 = vget_lane_u64(vreinterpret_u64_u8(vmovn_u16(non0)), 0);
+                    int k;
+                    if (m0 != 0) {
+                        k = __builtin_ctzll(m0) >> 3;
+                    }
+                    else {
+                        uint16x8_t non1 = vcgeq_u16(v1, vdupq_n_u16(0x80));
+                        uint64_t m1 = vget_lane_u64(vreinterpret_u64_u8(vmovn_u16(non1)), 0);
+                        k = 8 + (__builtin_ctzll(m1) >> 3);
+                    }
+                    for (int j = 0; j < k; j++) {
+                        p[j] = (char)data[i + j];
+                    }
+                    i += k;
+                    p += k;
+                    break;
+                }
+                uint8x16_t packed = vcombine_u8(vmovn_u16(v0), vmovn_u16(v1));
+                vst1q_u8((uint8_t *)p, packed);
+                i += 16;
+                p += 16;
+            }
+            if (i >= size) {
+                break;
+            }
+        }
+#elif STRINGLIB_SIZEOF_CHAR == 2 && defined(STRINGLIB_SIMD_SSE2)
+        if (data[i] < 0x80 && size - i >= 16) {
+            const __m128i hi_mask = _mm_set1_epi16((short)0xFF80);
+            const __m128i zero = _mm_setzero_si128();
+            while (size - i >= 16) {
+                __m128i v0 = _mm_loadu_si128((const __m128i *)(data + i));
+                __m128i v1 = _mm_loadu_si128((const __m128i *)(data + i + 8));
+                __m128i vor = _mm_or_si128(v0, v1);
+                if (_mm_movemask_epi8(_mm_cmpeq_epi16(_mm_and_si128(vor, hi_mask), zero)) != 0xFFFF) {
+                    int m0 = _mm_movemask_epi8(_mm_cmpeq_epi16(_mm_and_si128(v0, hi_mask), zero)) ^ 0xFFFF;
+                    int k;
+                    if (m0 != 0) {
+#  ifdef _MSC_VER
+                        unsigned long k_ul;
+                        _BitScanForward(&k_ul, (unsigned long)m0);
+                        k = (int)(k_ul >> 1);
+#  else
+                        k = __builtin_ctz((unsigned int)m0) >> 1;
+#  endif
+                    }
+                    else {
+                        int m1 = _mm_movemask_epi8(_mm_cmpeq_epi16(_mm_and_si128(v1, hi_mask), zero)) ^ 0xFFFF;
+#  ifdef _MSC_VER
+                        unsigned long k_ul;
+                        _BitScanForward(&k_ul, (unsigned long)m1);
+                        k = 8 + (int)(k_ul >> 1);
+#  else
+                        k = 8 + (__builtin_ctz((unsigned int)m1) >> 1);
+#  endif
+                    }
+                    for (int j = 0; j < k; j++) {
+                        p[j] = (char)data[i + j];
+                    }
+                    i += k;
+                    p += k;
+                    break;
+                }
+                _mm_storeu_si128((__m128i *)p, _mm_packus_epi16(v0, v1));
+                i += 16;
+                p += 16;
+            }
+            if (i >= size) {
+                break;
+            }
+        }
+#endif
         Py_UCS4 ch = data[i++];
 
         if (ch < 0x80) {

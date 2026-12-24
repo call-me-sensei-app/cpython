@@ -356,7 +356,24 @@ typedef struct pyruntimestate {
     bool wasm_type_reflection_available;
 #endif
 
+    /* Appended at end of _PyRuntimeState so zero existing offsets shift.
+       Exposes hidden Objects/dictobject.c split-dict helpers to dynamically
+       loaded core modules (e.g. _json) with zero new exported C-API symbols. */
+    struct _Py_dict_split_ops {
+        struct _dictkeysobject *(*new_frozen_split_keys)(
+            PyObject *const *keys, Py_ssize_t n, int *has_dup);
+        PyObject *(*new_from_frozen_split_keys)(
+            struct _dictkeysobject *keys, PyObject *const *values, Py_ssize_t n);
+        void (*keys_decref)(struct _dictkeysobject *keys);
+    } dict_split_ops;
+
 } _PyRuntimeState;
+
+extern struct _dictkeysobject *_PyDict_NewFrozenSplitKeys(
+    PyObject *const *keys, Py_ssize_t n, int *has_dup);
+extern PyObject *_PyDict_NewFromFrozenSplitKeys(
+    struct _dictkeysobject *keys, PyObject *const *values, Py_ssize_t n);
+extern void _PyDict_FrozenSplitKeysDecRef(struct _dictkeysobject *keys);
 
 
 /* other API */
