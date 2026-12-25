@@ -10,8 +10,10 @@ extern "C" {
 
 #if !defined(_Py_TIER2) && !defined(Py_GIL_DISABLED) && \
     defined(__aarch64__) && !defined(__AARCH64EB__) && \
+    defined(__LP64__) && !defined(__arm64e__) && !defined(__ILP32__) && \
     (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) && \
-    (defined(__APPLE__) || defined(__linux__))
+    (defined(__APPLE__) || defined(__linux__)) && \
+    (defined(PYLONG_BITS_IN_DIGIT) && PYLONG_BITS_IN_DIGIT == 30)
 #  define ANGELO_NATIVE_JIT 1
 #endif
 

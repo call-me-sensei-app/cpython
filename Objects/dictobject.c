@@ -850,7 +850,7 @@ static void
 free_keys_object(PyDictKeysObject *keys, bool use_qsbr)
 {
 #ifdef Py_GIL_DISABLED
-    if (use_qsbr) {
+    if (use_qsbr || keys->dk_kind == DICT_KEYS_SPLIT) {
         _PyMem_FreeDelayed(keys, _PyDict_KeysSize(keys));
         return;
     }
@@ -2859,7 +2859,7 @@ clear_lock_held(PyObject *op)
             Py_CLEAR(oldvalues->values[i]);
         }
         free_values(oldvalues, IS_DICT_SHARED(mp));
-        dictkeys_decref(interp, oldkeys, false);
+        dictkeys_decref(interp, oldkeys, IS_DICT_SHARED(mp));
     }
     ASSERT_CONSISTENT(mp);
 }
@@ -7541,7 +7541,6 @@ _PyDict_NewFrozenSplitKeys(PyObject *const *keys, Py_ssize_t n, int *has_dup)
     if (dk == NULL) {
         return NULL;
     }
-    dk->dk_kind = DICT_KEYS_SPLIT;
 
     size_t mask = DK_MASK(dk);
     PyDictUnicodeEntry *entries = DK_UNICODE_ENTRIES(dk);
@@ -7575,6 +7574,7 @@ _PyDict_NewFrozenSplitKeys(PyObject *const *keys, Py_ssize_t n, int *has_dup)
         assert(entries[i].me_value == NULL);
     }
 
+    dk->dk_kind = DICT_KEYS_SPLIT;
     dk->dk_nentries = n;
     dk->dk_usable = 0;
     return dk;

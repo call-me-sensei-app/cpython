@@ -3121,9 +3121,7 @@ float_to_radix_key(double d)
 {
     /* Map -0.0 to +0.0 in the sort key ONLY so -0.0 and +0.0 compare equal
        and preserve exact input relative order in the stable radix sort. */
-    if (d == 0.0) {
-        d = 0.0;
-    }
+    d = d + 0.0;
     uint64_t bits;
     memcpy(&bits, &d, sizeof(bits));
     uint64_t mask = (UINT64_C(0) - (bits >> 63)) | (UINT64_C(1) << 63);
@@ -3913,6 +3911,12 @@ list_sort_impl(PyListObject *self, PyObject *keyfunc, int reverse)
     PyObject *result = NULL;            /* guilty until proved innocent */
     Py_ssize_t i;
     PyObject **keys;
+    int list_is_sorted = 0;
+    int fast_sort_kind = 0; /* 1=compact int, 2=non-NaN float, 3=latin1 str */
+    intptr_t fast_int_min = 0;
+    intptr_t fast_int_max = 0;
+    uint64_t fast_flt_k0 = 0;
+    uint64_t fast_flt_diff = 0;
 
     assert(self != NULL);
     assert(PyList_Check(self));
@@ -3962,14 +3966,6 @@ list_sort_impl(PyListObject *self, PyObject *keyfunc, int reverse)
         lo.keys = keys;
         lo.values = saved_ob_item;
     }
-
-
-    int list_is_sorted = 0;
-    int fast_sort_kind = 0; /* 1=compact int, 2=non-NaN float, 3=latin1 str */
-    intptr_t fast_int_min = 0;
-    intptr_t fast_int_max = 0;
-    uint64_t fast_flt_k0 = 0;
-    uint64_t fast_flt_diff = 0;
 
     /* The pre-sort check: here's where we decide which compare function to use.
      * How much optimization is safe? We test for homogeneity with respect to

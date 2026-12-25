@@ -382,9 +382,15 @@ json_writer_reserve(_PyUnicodeWriter *writer, Py_ssize_t need, Py_UCS4 maxchar)
     }
     if (writer->pos <= PY_SSIZE_T_MAX - need) {
         Py_ssize_t req = writer->pos + need;
-        Py_ssize_t target = writer->size
-            ? (writer->size <= PY_SSIZE_T_MAX / 2 ? writer->size * 2 : req)
-            : 64;
+        Py_ssize_t target;
+        if (writer->size == 0) {
+            target = 64;
+        }
+        else {
+            Py_ssize_t extra = writer->size >> 2;
+            target = (writer->size <= PY_SSIZE_T_MAX - extra)
+                     ? (writer->size + extra) : req;
+        }
         if (target < req) {
             target = req;
         }
@@ -2315,7 +2321,13 @@ _parse_object_unicode(PyScannerObject *s, PyObject *memo, JsonKeyCache *kcache,
                         }
 
                         if (borrowed_key == NULL) {
-                            if (kmax <= 0x7F) {
+                            if (klen <= 1 && kmax <= 0xFF) {
+                                Py_UCS1 ch1 = (klen == 1) ? (Py_UCS1)data[kstart] : 0;
+                                key = PyUnicode_FromKindAndData(PyUnicode_1BYTE_KIND, &ch1, klen);
+                                if (key == NULL)
+                                    goto bail;
+                            }
+                            else if (kmax <= 0x7F) {
                                 key = PyUnicode_New(klen, 127);
                                 if (key == NULL)
                                     goto bail;

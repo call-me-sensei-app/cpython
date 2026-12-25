@@ -48,6 +48,10 @@
 #ifdef __APPLE__
 #  include <libkern/OSCacheControl.h>
 #  include <pthread.h>
+#elif defined(__linux__)
+#  include <pthread.h>
+#  include <unistd.h>
+#  include <sys/syscall.h>
 #endif
 
 /* =========================================================================
@@ -70,6 +74,7 @@
 #define AJ_MAX_PATCHES     1024
 #define AJ_MAX_LITS          64
 #define AJ_SLAB_SIZE       (256U * 1024U)
+#define AJ_LINUX_SLAB_SIZE (1024U * 1024U)
 #define AJ_MAX_TOTAL_BYTES (16U * 1024U * 1024U)
 #define AJ_BREAKER_PERIOD  4096
 
@@ -91,7 +96,10 @@
 #define AJ_LOOP_BLACKLIST    0xFFFFU
 
 #define AJ_FUNC_WARMUP        8U
-#define AJ_FUNC_BLACKLIST ((void *)(uintptr_t)1)
+#define AJ_FUNC_BLACKLIST     ((void *)(uintptr_t)1)
+#define AJ_IS_WARMUP_TAG(p)   (((uintptr_t)(p) & 3U) == 2U)
+#define AJ_MAKE_WARMUP_TAG(n) ((void *)(((uintptr_t)(n) << 2) | 2U))
+#define AJ_WARMUP_COUNT(p)    ((uintptr_t)(p) >> 2)
 
 enum {
     AJ_STATUS_OK                   = 0,  /* normal completion / return */
@@ -257,6 +265,9 @@ typedef struct {
     void      *append_fn_bool;
     int64_t    ret_i64;
     double     ret_f64;
+    int64_t    ret_origin;
+    uint64_t   written_mask;
+    uint64_t   snap_written_mask[AJ_MAX_NEST_DEPTH];
     int64_t    exit_pc;
     int64_t    deopt_lid;
     int64_t    rec_depth;
@@ -265,6 +276,8 @@ typedef struct {
 
 _Static_assert(sizeof(AngeloJitCtx) <= 32760, "AngeloJitCtx must fit ARM64 LDR/STR imm12*8");
 _Static_assert(sizeof(long) == 8, "Angelo ARM64 JIT requires LP64 (64-bit long)");
+_Static_assert(sizeof(digit) == 4 && PYLONG_BITS_IN_DIGIT == 30,
+               "Angelo ARM64 JIT requires 30-bit PyLong digits (4-byte digit)");
 
 typedef int64_t (*AngeloJitEntryFn)(AngeloJitCtx *ctx);
 
@@ -413,6 +426,8 @@ typedef struct {
     AJPureAluSpec pure_alu;
 } AJInnerLoop;
 
+typedef struct AJSlab AJSlab;
+
 typedef struct AngeloJitCode {
     uint8_t       is_loop;
     uint8_t       loop_kind;     /* AJLoopKind */
@@ -431,6 +446,12 @@ typedef struct AngeloJitCode {
     uint8_t       local_written[AJ_MAX_LOCALS];
     uint8_t       local_snap[AJ_MAX_LOCALS];
     int8_t        local_reg[AJ_MAX_LOCALS]; /* pinned reg or -1 */
+    uint8_t       iter_target_local[2]; /* 0xFF if none; single-write list/tuple iter target */
+    uint32_t      local_always_written; /* bitmask: written unconditionally before any branch */
+    uint32_t      local_cond_written;   /* bitmask: needs runtime written_mask bit */
+    uint8_t       slot_always_written;  /* bitmask (8 slots) */
+    uint8_t       slot_cond_written;    /* bitmask (8 slots) */
+    int16_t       func_local_origin[AJ_MAX_LOCALS]; /* whole-func provenance: -3=unseen,-2=unknown,-1=fresh,0..5=arg,>=1024=const */
     uint8_t       iter_elem_type;  /* iter0 elem type (LIST/TUPLE/SEQBUF/ENUM/ZIP2) */
     uint8_t       iter1_elem_type; /* iter1 elem type (ZIP2) */
     uint8_t       iter0_sit_kind;  /* AJSeqIterKind for SEQBUF/ENUMERATE/ZIP2 */
@@ -492,60 +513,149 @@ typedef struct AngeloJitCode {
     int32_t       in_use;        /* active execution count */
 
     AngeloJitEntryFn entry;
+    AJSlab       *slab;
+    uint64_t      slab_gen;
     size_t        code_bytes;
 } AngeloJitCode;
 
-static inline void
-aj_release_code(AngeloJitCode *jc)
-{
-    if (jc == NULL) return;
-    if (jc->in_use > 0) {
-        jc->pending_free = 1;
-    }
-    else {
-        PyMem_RawFree(jc);
-    }
-}
-
-typedef struct AJSlab {
+struct AJSlab {
     struct AJSlab *next;
-    uint8_t       *mem;
+    uint8_t       *mem;    /* RX mapping (or MAP_JIT RWX on macOS) */
+#ifndef __APPLE__
+    uint8_t       *rw_mem; /* RW dual-map view (NULL for single-page mprotect fallback) */
+#endif
     size_t         size;
     size_t         used;
-} AJSlab;
+    size_t         charged_bytes;
+    int32_t        live_count;
+};
 
 static PyMutex        g_jit_mutex = {0};
 static int            g_jit_enabled = -1; /* -1=uninit, 0=off, 1=on */
 static AJSlab        *g_slabs = NULL;
-static size_t         g_total_code_bytes = 0;
+static uint64_t       g_slab_gen = 1;
+static uint64_t       g_total_code_bytes = 0;
 static AngeloJitCode *g_loop_table[AJ_LOOP_TABLE_CAP];
 static uint32_t       g_loop_next_slot = 0;
 static uint32_t       g_loop_active_count = 0;
 static uint32_t       g_loop_high_water = 0;
 
-/* Diagnostic stats */
+/* Diagnostic stats (accessed via relaxed atomics) */
 static uint64_t g_stat_loops_compiled = 0;
 static uint64_t g_stat_funcs_compiled = 0;
 static uint64_t g_stat_loop_entries   = 0;
 static uint64_t g_stat_func_entries   = 0;
 static uint64_t g_stat_deopts         = 0;
 
+static inline void
+aj_stat_inc(uint64_t *counter)
+{
+    uint64_t v = _Py_atomic_load_uint64_relaxed(counter);
+    _Py_atomic_store_uint64_relaxed(counter, v + 1U);
+}
+
+static void
+aj_slab_unref_locked(AJSlab *slab)
+{
+    if (slab == NULL) return;
+    if (--slab->live_count > 0) return;
+
+    /* Reclaim slab memory and code-cache charge when last live code unit frees. */
+    uint64_t cur_total = _Py_atomic_load_uint64_relaxed(&g_total_code_bytes);
+    uint64_t new_total = (cur_total >= slab->charged_bytes)
+                         ? (cur_total - slab->charged_bytes) : 0U;
+    _Py_atomic_store_uint64_relaxed(&g_total_code_bytes, new_total);
+
+#ifndef __APPLE__
+    if (slab == g_slabs && slab->rw_mem != NULL) {
+        slab->used = 0;
+        slab->charged_bytes = 0;
+        return;
+    }
+#else
+    if (slab == g_slabs) {
+        slab->used = 0;
+        slab->charged_bytes = 0;
+        return;
+    }
+#endif
+
+    AJSlab **pp = &g_slabs;
+    while (*pp != NULL) {
+        if (*pp == slab) {
+            *pp = slab->next;
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+#ifndef __APPLE__
+    if (slab->rw_mem != NULL) {
+        munmap(slab->rw_mem, slab->size);
+    }
+#endif
+    munmap(slab->mem, slab->size);
+    PyMem_RawFree(slab);
+}
+
+static void
+aj_free_code_now(AngeloJitCode *jc)
+{
+    if (jc == NULL) return;
+    AJSlab *slab = jc->slab;
+    uint64_t gen = jc->slab_gen;
+    jc->slab = NULL;
+    if (slab != NULL) {
+        PyMutex_Lock(&g_jit_mutex);
+        if (gen == _Py_atomic_load_uint64_relaxed(&g_slab_gen)) {
+            aj_slab_unref_locked(slab);
+        }
+        PyMutex_Unlock(&g_jit_mutex);
+    }
+    PyMem_RawFree(jc);
+}
+
+/* Must be called with g_jit_mutex held. */
+static inline void
+aj_release_code_locked(AngeloJitCode *jc)
+{
+    if (jc == NULL) return;
+    if (jc->in_use > 0) {
+        jc->pending_free = 1;
+    }
+    else {
+        AJSlab *slab = jc->slab;
+        uint64_t gen = jc->slab_gen;
+        jc->slab = NULL;
+        if (slab != NULL && gen == _Py_atomic_load_uint64_relaxed(&g_slab_gen)) {
+            aj_slab_unref_locked(slab);
+        }
+        PyMem_RawFree(jc);
+    }
+}
+
 static inline int
 aj_is_enabled(void)
 {
-    if (__builtin_expect(g_jit_enabled >= 0, 1)) {
-        return g_jit_enabled;
+    int cur = _Py_atomic_load_int_relaxed(&g_jit_enabled);
+    if (__builtin_expect(cur >= 0, 1)) {
+        return cur;
     }
-    const char *env = getenv("PYTHONANGELOJIT");
-    if (env != NULL && (env[0] == '0' || env[0] == 'n' || env[0] == 'N' ||
-                        strcmp(env, "false") == 0 || strcmp(env, "off") == 0))
-    {
-        g_jit_enabled = 0;
+    PyMutex_Lock(&g_jit_mutex);
+    cur = _Py_atomic_load_int_relaxed(&g_jit_enabled);
+    if (cur < 0) {
+        const char *env = getenv("PYTHONANGELOJIT");
+        if (env != NULL && (env[0] == '0' || env[0] == 'n' || env[0] == 'N' ||
+                            strcmp(env, "false") == 0 || strcmp(env, "off") == 0))
+        {
+            cur = 0;
+        }
+        else {
+            cur = 1;
+        }
+        _Py_atomic_store_int_relaxed(&g_jit_enabled, cur);
     }
-    else {
-        g_jit_enabled = 1;
-    }
-    return g_jit_enabled;
+    PyMutex_Unlock(&g_jit_mutex);
+    return cur;
 }
 
 /* =========================================================================
@@ -553,11 +663,21 @@ aj_is_enabled(void)
  * ========================================================================= */
 
 static void *
-aj_emit_to_exec(const uint32_t *insns, size_t count, size_t *bytes_out)
+aj_emit_to_exec(const uint32_t *insns, size_t count, size_t *bytes_out,
+                AJSlab **slab_out, uint64_t *slab_gen_out)
 {
+    *slab_out = NULL;
+    *slab_gen_out = 0;
     size_t bytes = count * sizeof(uint32_t);
     size_t aligned = (bytes + 15U) & ~(size_t)15U;
-    if (aligned == 0 || g_total_code_bytes + aligned > AJ_MAX_TOTAL_BYTES) {
+    if (aligned == 0) {
+        return NULL;
+    }
+
+    PyMutex_Lock(&g_jit_mutex);
+    uint64_t cur_total = _Py_atomic_load_uint64_relaxed(&g_total_code_bytes);
+    if (cur_total + aligned > AJ_MAX_TOTAL_BYTES) {
+        PyMutex_Unlock(&g_jit_mutex);
         return NULL;
     }
 
@@ -568,16 +688,17 @@ aj_emit_to_exec(const uint32_t *insns, size_t count, size_t *bytes_out)
         void *mem = mmap(NULL, sz, PROT_READ | PROT_WRITE | PROT_EXEC,
                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
         if (mem == MAP_FAILED) {
+            PyMutex_Unlock(&g_jit_mutex);
             return NULL;
         }
-        slab = (AJSlab *)PyMem_RawMalloc(sizeof(AJSlab));
+        slab = (AJSlab *)PyMem_RawCalloc(1, sizeof(AJSlab));
         if (slab == NULL) {
             munmap(mem, sz);
+            PyMutex_Unlock(&g_jit_mutex);
             return NULL;
         }
         slab->mem = (uint8_t *)mem;
         slab->size = sz;
-        slab->used = 0;
         slab->next = g_slabs;
         g_slabs = slab;
     }
@@ -591,36 +712,129 @@ aj_emit_to_exec(const uint32_t *insns, size_t count, size_t *bytes_out)
     }
     sys_icache_invalidate(dst, bytes);
     slab->used += aligned;
-    g_total_code_bytes += aligned;
+    slab->charged_bytes += aligned;
+    slab->live_count++;
+    uint64_t gen = _Py_atomic_load_uint64_relaxed(&g_slab_gen);
+    _Py_atomic_store_uint64_relaxed(&g_total_code_bytes, cur_total + aligned);
+    PyMutex_Unlock(&g_jit_mutex);
     *bytes_out = bytes;
+    *slab_out = slab;
+    *slab_gen_out = gen;
     return dst;
 #else
-    /* Strict W^X on Linux aarch64: map RW -> copy -> mprotect RX. */
-    size_t page = 65536U;
+    /* Strict W^X on Linux aarch64: bump-allocate inside shared 1 MiB dual-view
+     * memfd slabs (RW view + RX view), with sysconf(_SC_PAGESIZE) fallback. */
+    AJSlab *slab = g_slabs;
+    if (slab != NULL && slab->rw_mem != NULL && slab->used + aligned <= slab->size) {
+        size_t off = slab->used;
+        memcpy(slab->rw_mem + off, insns, bytes);
+        uint8_t *rx = slab->mem + off;
+        __builtin___clear_cache((char *)rx, (char *)rx + bytes);
+        slab->used += aligned;
+        slab->charged_bytes += aligned;
+        slab->live_count++;
+        uint64_t gen = _Py_atomic_load_uint64_relaxed(&g_slab_gen);
+        _Py_atomic_store_uint64_relaxed(&g_total_code_bytes, cur_total + aligned);
+        PyMutex_Unlock(&g_jit_mutex);
+        *bytes_out = bytes;
+        *slab_out = slab;
+        *slab_gen_out = gen;
+        return rx;
+    }
+
+    long psize = sysconf(_SC_PAGESIZE);
+    size_t page = (psize > 0) ? (size_t)psize : 65536U;
+    size_t slab_sz = aligned > AJ_LINUX_SLAB_SIZE
+                     ? ((aligned + page - 1U) & ~(page - 1U))
+                     : AJ_LINUX_SLAB_SIZE;
+    static int g_memfd_exec_blocked = 0; /* protected by g_jit_mutex */
+    int fd = -1;
+#ifdef SYS_memfd_create
+    if (!g_memfd_exec_blocked) {
+        fd = (int)syscall(SYS_memfd_create, "angelo_jit", 1U /* MFD_CLOEXEC */);
+        if (fd < 0) {
+            g_memfd_exec_blocked = 1;
+        }
+    }
+#endif
+    if (fd >= 0) {
+        if (ftruncate(fd, (off_t)slab_sz) == 0) {
+            void *rw = mmap(NULL, slab_sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            void *rx = mmap(NULL, slab_sz, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+            close(fd);
+            if (rw != MAP_FAILED && rx != MAP_FAILED) {
+                slab = (AJSlab *)PyMem_RawCalloc(1, sizeof(AJSlab));
+                if (slab != NULL) {
+                    memcpy(rw, insns, bytes);
+                    __builtin___clear_cache((char *)rx, (char *)rx + bytes);
+                    slab->mem = (uint8_t *)rx;
+                    slab->rw_mem = (uint8_t *)rw;
+                    slab->size = slab_sz;
+                    slab->used = aligned;
+                    slab->charged_bytes = aligned;
+                    slab->live_count = 1;
+                    slab->next = g_slabs;
+                    g_slabs = slab;
+                    uint64_t gen = _Py_atomic_load_uint64_relaxed(&g_slab_gen);
+                    _Py_atomic_store_uint64_relaxed(&g_total_code_bytes, cur_total + aligned);
+                    PyMutex_Unlock(&g_jit_mutex);
+                    *bytes_out = bytes;
+                    *slab_out = slab;
+                    *slab_gen_out = gen;
+                    return rx;
+                }
+            }
+            else if (rx == MAP_FAILED) {
+                g_memfd_exec_blocked = 1;
+            }
+            if (rw != MAP_FAILED) munmap(rw, slab_sz);
+            if (rx != MAP_FAILED) munmap(rx, slab_sz);
+        }
+        else {
+            close(fd);
+            g_memfd_exec_blocked = 1;
+        }
+    }
+
+    /* Fallback when memfd_create is unavailable/blocked: page-granular mmap + mprotect RX */
     size_t sz = (aligned + page - 1U) & ~(page - 1U);
+    if (cur_total + sz > AJ_MAX_TOTAL_BYTES) {
+        PyMutex_Unlock(&g_jit_mutex);
+        return NULL;
+    }
     void *mem = mmap(NULL, sz, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mem == MAP_FAILED) {
+        PyMutex_Unlock(&g_jit_mutex);
         return NULL;
     }
     memcpy(mem, insns, bytes);
     if (mprotect(mem, sz, PROT_READ | PROT_EXEC) != 0) {
         munmap(mem, sz);
+        PyMutex_Unlock(&g_jit_mutex);
         return NULL;
     }
     __builtin___clear_cache((char *)mem, (char *)mem + bytes);
-    AJSlab *slab = (AJSlab *)PyMem_RawMalloc(sizeof(AJSlab));
+    slab = (AJSlab *)PyMem_RawCalloc(1, sizeof(AJSlab));
     if (slab == NULL) {
         munmap(mem, sz);
+        PyMutex_Unlock(&g_jit_mutex);
         return NULL;
     }
     slab->mem = (uint8_t *)mem;
+    slab->rw_mem = NULL;
     slab->size = sz;
     slab->used = bytes;
+    slab->charged_bytes = sz;
+    slab->live_count = 1;
     slab->next = g_slabs;
     g_slabs = slab;
-    g_total_code_bytes += sz;
+    uint64_t gen = _Py_atomic_load_uint64_relaxed(&g_slab_gen);
+    _Py_atomic_store_uint64_relaxed(&g_total_code_bytes, cur_total + sz);
+    PyMutex_Unlock(&g_jit_mutex);
     *bytes_out = bytes;
+    *slab_out = slab;
+    *slab_gen_out = gen;
     return mem;
 #endif
 }
@@ -1294,6 +1508,17 @@ a_store_slot(Arm64Asm *a, const AngeloJitCode *jc, int sidx, int src_reg)
         if (sp->reg >= 0) a_mov(a, sp->reg, src_reg);
         else a_str(a, src_reg, X_CTX, offsetof(AngeloJitCtx, slots_i64) + (size_t)sidx * 8U);
     }
+}
+
+/* Mark dynamically written local/slot bits in ctx.written_mask (clobbers only X_TMP0/X_TMP1). */
+static void
+a_emit_mark_written(Arm64Asm *a, uint64_t mask)
+{
+    if (mask == 0) return;
+    a_ldr(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, written_mask));
+    a_mov_imm64(a, X_TMP1, (int64_t)mask);
+    a_orr(a, X_TMP0, X_TMP0, X_TMP1);
+    a_str(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, written_mask));
 }
 
 /* Emit exact int64 binary op (dst = lhs op rhs), exploiting compile-time constants when available. */
@@ -2526,7 +2751,9 @@ typedef struct {
     /* Extra compile-time info for constants/methods/slots/containers/globals/ranges */
     uint8_t local_idx;
     uint8_t is_local;        /* 1 iff value came directly from LOAD_FAST* / STORE_FAST_LOAD_FAST */
-    uint8_t is_fresh;        /* 1 iff CPython guarantees a fresh object (or bool singleton) for LIST_APPEND */
+    uint8_t is_fresh;        /* 1 iff CPython guarantees a fresh object (or bool/small-int singleton) */
+    uint8_t iter_src;        /* 0=none, 1=outer iter0 list/tuple elem, 2=outer iter1 list/tuple elem */
+    int16_t origin;          /* whole-func provenance: -2=unknown, -1=fresh, 0..5=arg, >=1024=co_consts */
     uint8_t cont_idx;
     uint8_t method_guard_idx;
     uint8_t intrinsic_id;
@@ -2544,6 +2771,8 @@ static inline void
 aj_clear_val_meta(AJStackVal *v)
 {
     v->is_local = 0;
+    v->iter_src = 0;
+    v->origin = -1;
     v->is_const_i64 = 0;
     v->const_i64 = 0;
     v->iv_loop_id = -1;
@@ -2913,9 +3142,16 @@ aj_merge_edge(
             merge_stk[tgt][k].local_idx != stk[k].local_idx)
         {
             merge_stk[tgt][k].is_local = 0;
+            merge_stk[tgt][k].is_fresh = 0;
         }
         if (!stk[k].is_fresh) {
             merge_stk[tgt][k].is_fresh = 0;
+        }
+        if (merge_stk[tgt][k].iter_src != stk[k].iter_src) {
+            merge_stk[tgt][k].iter_src = 0;
+        }
+        if (merge_stk[tgt][k].origin != stk[k].origin) {
+            merge_stk[tgt][k].origin = -2;
         }
     }
     return 1;
@@ -3467,6 +3703,7 @@ aj_inline_leaf_callable(
     const int *arg_regs,
     int base_x,
     int base_d,
+    int caller_always_written,
     Arm64Asm *a,          /* NULL during analysis pass */
     AJInlineMergeScratch *ims,
     int deopt_lbl,
@@ -3509,6 +3746,7 @@ aj_inline_leaf_callable(
         cloc[li] = arg_vals[i];
         cloc[li].iv_loop_id = -1;
         cloc[li].is_const_i64 = 0;
+        cloc[li].is_fresh = (cloc[li].type == AJ_T_BOOL) ? 1 : 0;
         def_locals |= (1U << li);
         if (a != NULL) {
             if (cloc[li].type == AJ_T_FLOAT || cloc[li].type == AJ_T_INT || cloc[li].type == AJ_T_BOOL) {
@@ -3534,6 +3772,8 @@ aj_inline_leaf_callable(
     int sreg[AJ_MAX_STACK];
     int sp = 0;
     int reachable = 1;
+    int callee_seen_branch = 0;
+    int ret_all_fresh = 1;
     uint8_t ret_type = AJ_T_UNDEF;
     int has_return = 0;
     int same_globals = (callee->func_globals == frame->f_globals &&
@@ -3651,6 +3891,7 @@ aj_inline_leaf_callable(
             cloc[arg] = v;
             cloc[arg].is_const_i64 = 0;
             cloc[arg].iv_loop_id = -1;
+            cloc[arg].is_fresh = (v.type == AJ_T_BOOL) ? 1 : 0;
             def_locals |= (1U << arg);
             if (a != NULL) a_inl_store_local(a, v.type, arg, sreg[sp]);
             break;
@@ -3665,6 +3906,7 @@ aj_inline_leaf_callable(
             cloc[st] = v;
             cloc[st].is_const_i64 = 0;
             cloc[st].iv_loop_id = -1;
+            cloc[st].is_fresh = (v.type == AJ_T_BOOL) ? 1 : 0;
             def_locals |= (1U << st);
             if (a != NULL) a_inl_store_local(a, v.type, st, sreg[sp]);
 
@@ -3702,6 +3944,7 @@ aj_inline_leaf_callable(
                 cloc[pair[k]] = v;
                 cloc[pair[k]].is_const_i64 = 0;
                 cloc[pair[k]].iv_loop_id = -1;
+                cloc[pair[k]].is_fresh = (v.type == AJ_T_BOOL) ? 1 : 0;
                 def_locals |= (1U << pair[k]);
                 if (a != NULL) a_inl_store_local(a, v.type, pair[k], sreg[sp]);
             }
@@ -3726,12 +3969,14 @@ aj_inline_leaf_callable(
                 stk[sp].type = AJ_T_INT;
                 stk[sp].is_const_i64 = 1;
                 stk[sp].const_i64 = iv;
+                stk[sp].is_fresh = _PY_IS_SMALL_INT(iv) ? 1 : 0;
                 sreg[sp] = next_x;
                 if (a != NULL) a_mov_imm64(a, next_x, iv);
             }
             else if (PyBool_Check(c)) {
                 if (next_x > 7) return 0;
                 stk[sp].type = AJ_T_BOOL;
+                stk[sp].is_fresh = 1;
                 sreg[sp] = next_x;
                 if (a != NULL) a_mov_imm64(a, next_x, (c == Py_True) ? 1 : 0);
             }
@@ -3864,6 +4109,16 @@ aj_inline_leaf_callable(
             if (cf) {
                 *callee_faulted_out = 1;
             }
+            uint8_t ciid = stk[mpos].intrinsic_id;
+            if (ciid == AJ_INT_LEN || ciid == AJ_INT_MATH_SQRT || ciid == AJ_INT_MATH_FABS ||
+                ciid == AJ_INT_MATH_FMA ||
+                ((ciid == AJ_INT_MATH_FLOOR || ciid == AJ_INT_MATH_CEIL ||
+                  ciid == AJ_INT_MATH_TRUNC || ciid == AJ_INT_INT) &&
+                 cnargs == 1 && stk[mpos + 2].type != AJ_T_INT) ||
+                (ciid == AJ_INT_FLOAT && cnargs == 1 && stk[mpos + 2].type != AJ_T_FLOAT))
+            {
+                rv.is_fresh = 1;
+            }
             sp = mpos;
             stk[sp] = rv;
             sreg[sp] = rreg;
@@ -3916,6 +4171,7 @@ aj_inline_leaf_callable(
             if (sp < 1) return 0;
             AJStackVal *v = &stk[sp - 1];
             v->is_const_i64 = 0;
+            v->is_fresh = 1;
             if (v->type == AJ_T_FLOAT) {
                 if (a != NULL) a_fneg(a, sreg[sp - 1], sreg[sp - 1]);
             }
@@ -3936,6 +4192,7 @@ aj_inline_leaf_callable(
         case UNARY_INVERT:
             if (sp < 1 || stk[sp - 1].type != AJ_T_INT) return 0;
             stk[sp - 1].is_const_i64 = 0;
+            stk[sp - 1].is_fresh = 1;
             if (a != NULL) a_mvn(a, sreg[sp - 1], sreg[sp - 1]);
             break;
 
@@ -3943,6 +4200,7 @@ aj_inline_leaf_callable(
             if (sp < 1) return 0;
             AJStackVal v = stk[sp - 1];
             stk[sp - 1].is_const_i64 = 0;
+            stk[sp - 1].is_fresh = 1;
             if (v.type == AJ_T_FLOAT) {
                 if (next_x > 7) return 0;
                 if (a != NULL) { a_fcmp0(a, sreg[sp - 1]); a_cset(a, next_x, CC_EQ); }
@@ -3963,6 +4221,7 @@ aj_inline_leaf_callable(
             if (sp < 1) return 0;
             AJStackVal v = stk[sp - 1];
             stk[sp - 1].is_const_i64 = 0;
+            stk[sp - 1].is_fresh = 1;
             if (v.type == AJ_T_BOOL) {
                 /* already 0 or 1 */
             }
@@ -4025,6 +4284,7 @@ aj_inline_leaf_callable(
             AJStackVal val   = stk[sp - 2];
             if (owner.type != AJ_T_SLOT_OBJ) return 0;
             if (val.type != AJ_T_FLOAT && val.type != AJ_T_INT) return 0;
+            if (!val.is_fresh) return 0;
             PyObject *owner_obj = frame->localsplus[owner.local_idx];
             uint32_t slot_tp_ver = read_u32(&ccode[pc + 2].cache);
             uint16_t slot_off = ccode[pc + 4].cache;
@@ -4036,7 +4296,15 @@ aj_inline_leaf_callable(
             }
             int sidx = aj_get_or_add_slot(jc, owner.local_idx, slot_tp_ver, slot_off, val.type, 1);
             if (sidx < 0) return 0;
-            if (a != NULL) a_store_slot(a, jc, sidx, sreg[sp - 2]);
+            if (a == NULL && caller_always_written && !callee_seen_branch) {
+                jc->slot_always_written |= (uint8_t)(1U << sidx);
+            }
+            if (a != NULL) {
+                a_store_slot(a, jc, sidx, sreg[sp - 2]);
+                if ((jc->slot_cond_written & (1U << sidx)) != 0) {
+                    a_emit_mark_written(a, 1ULL << (32 + sidx));
+                }
+            }
             sp -= 2;
             break;
         }
@@ -4123,6 +4391,7 @@ aj_inline_leaf_callable(
                 memset(&stk[sp], 0, sizeof(AJStackVal));
                 stk[sp].type = AJ_T_FLOAT;
                 stk[sp].iv_loop_id = -1;
+                stk[sp].is_fresh = 1;
                 sreg[sp] = dst;
                 sp++;
             }
@@ -4145,6 +4414,9 @@ aj_inline_leaf_callable(
                                 (base_op == NB_AND || base_op == NB_OR || base_op == NB_XOR))
                                ? AJ_T_BOOL : AJ_T_INT;
                 stk[sp].iv_loop_id = -1;
+                /* CPython long_rem / long_rshift(x, 0) may return lhs itself (preserving `is`
+                 * identity when |a|<|b| with multi-digit operands or a <= -2^30 for >> 0). */
+                stk[sp].is_fresh = (base_op != NB_REMAINDER && base_op != NB_RSHIFT) ? 1 : 0;
                 sreg[sp] = lr;
                 sp++;
             }
@@ -4204,6 +4476,7 @@ aj_inline_leaf_callable(
             memset(&stk[sp], 0, sizeof(AJStackVal));
             stk[sp].type = AJ_T_BOOL;
             stk[sp].iv_loop_id = -1;
+            stk[sp].is_fresh = 1;
             sreg[sp] = dst_x;
             sp++;
             break;
@@ -4211,6 +4484,7 @@ aj_inline_leaf_callable(
 
         case POP_JUMP_IF_FALSE:
         case POP_JUMP_IF_TRUE: {
+            callee_seen_branch = 1;
             if (sp < 1) return 0;
             AJStackVal cond = stk[--sp];
             int cr = sreg[sp];
@@ -4241,6 +4515,7 @@ aj_inline_leaf_callable(
         }
 
         case JUMP_FORWARD: {
+            callee_seen_branch = 1;
             int target_pc = pc + sz + (int)arg;
             if (target_pc <= pc || target_pc >= clen) return 0;
             if (!aj_merge_edge(seen_sp, merge_stk, merge_sreg, merge_def,
@@ -4263,6 +4538,7 @@ aj_inline_leaf_callable(
             if (rt != AJ_T_INT && rt != AJ_T_FLOAT && rt != AJ_T_BOOL) return 0;
             if (ret_type == AJ_T_UNDEF) ret_type = rt;
             else if (ret_type != rt) return 0;
+            if (rt != AJ_T_BOOL && !stk[0].is_fresh) ret_all_fresh = 0;
             has_return = 1;
             if (a != NULL) {
                 if (rt == AJ_T_FLOAT) a_fmov(a, D_TMP3, sreg[0]);
@@ -4278,7 +4554,7 @@ aj_inline_leaf_callable(
 
         case RETURN_CONST: {
             PyObject *c = PyTuple_GET_ITEM(cco->co_consts, arg);
-            int64_t iv;
+            int64_t iv = 0;
             double dv;
             uint8_t rt = AJ_T_UNDEF;
             if (aj_unbox_f64(c, &dv)) rt = AJ_T_FLOAT;
@@ -4287,6 +4563,9 @@ aj_inline_leaf_callable(
             else return 0;
             if (ret_type == AJ_T_UNDEF) ret_type = rt;
             else if (ret_type != rt) return 0;
+            if (rt != AJ_T_BOOL && !(rt == AJ_T_INT && _PY_IS_SMALL_INT(iv))) {
+                ret_all_fresh = 0;
+            }
             has_return = 1;
             if (a != NULL) {
                 if (rt == AJ_T_FLOAT) a_mov_f64(a, D_TMP3, dv);
@@ -4341,6 +4620,7 @@ aj_inline_leaf_callable(
     memset(ret_val_out, 0, sizeof(*ret_val_out));
     ret_val_out->type = ret_type;
     ret_val_out->iv_loop_id = -1;
+    ret_val_out->is_fresh = (uint8_t)ret_all_fresh;
     return 1;
 }
 
@@ -4540,6 +4820,10 @@ a_emit_save_snapshot_depth(Arm64Asm *a, const AngeloJitCode *jc, int depth,
                 a_str(a, X_TMP0, X_CTX, s_i64_base + (size_t)i * 8U);
             }
         }
+    }
+    if (jc->local_cond_written != 0 || jc->slot_cond_written != 0) {
+        a_ldr(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, written_mask));
+        a_str(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, snap_written_mask) + (size_t)depth * 8U);
     }
 }
 
@@ -4781,6 +5065,18 @@ aj_prescan_inner_loops(AngeloJitCode *jc, PyCodeObject *code, int start_pc, int 
             }
         }
     }
+    else if (jc->loop_kind == AJ_LOOP_LIST || jc->loop_kind == AJ_LOOP_TUPLE) {
+        int p1 = start_pc + aj_instr_size(bc[start_pc].op.code);
+        if (p1 < end_pc) {
+            uint8_t op1 = bc[p1].op.code;
+            uint8_t lv = 0xFF;
+            if (op1 == STORE_FAST) lv = bc[p1].op.arg;
+            else if (op1 == STORE_FAST_LOAD_FAST) lv = bc[p1].op.arg >> 4;
+            if (lv < jc->nlocals && write_cnt[lv] == 1) {
+                jc->iter_target_local[0] = lv;
+            }
+        }
+    }
     else if (jc->loop_kind == AJ_LOOP_SEQBUF) {
         int p1 = start_pc + aj_instr_size(bc[start_pc].op.code);
         if (p1 < end_pc) {
@@ -4818,6 +5114,19 @@ aj_prescan_inner_loops(AngeloJitCode *jc, PyCodeObject *code, int start_pc, int 
                 jc->local_fresh_mask |= (1U << v0);
             if (s1_fresh && v1 < jc->nlocals && write_cnt[v1] == 1 && read_cnt[v1] == 1)
                 jc->local_fresh_mask |= (1U << v1);
+            if (jc->loop_kind == AJ_LOOP_ENUMERATE) {
+                if (!s1_fresh && v1 < jc->nlocals && write_cnt[v1] == 1) {
+                    jc->iter_target_local[0] = v1;
+                }
+            }
+            else {
+                if (!s0_fresh && v0 < jc->nlocals && write_cnt[v0] == 1) {
+                    jc->iter_target_local[0] = v0;
+                }
+                if (!s1_fresh && v1 < jc->nlocals && write_cnt[v1] == 1) {
+                    jc->iter_target_local[1] = v1;
+                }
+            }
         }
     }
     for (int i = 0; i < jc->n_inner_loops; i++) {
@@ -6373,6 +6682,21 @@ a_emit_vec_preloop(Arm64Asm *a, const AngeloJitCode *jc, const AJVecSpec *v, int
         a_skip_end_bcond(a, sk_l4_done, CC_LT);
     }
 
+    uint64_t vec_wmask = 0;
+    if ((jc->local_cond_written & (1U << iv)) != 0) vec_wmask |= (1ULL << iv);
+    if (v->kind == AJ_VEC_NBODY) {
+        for (int k = 3; k <= 6; k++) {
+            if ((jc->local_cond_written & (1U << v->aux_locals[k])) != 0) {
+                vec_wmask |= (1ULL << v->aux_locals[k]);
+            }
+        }
+    }
+    else if (v->kind == AJ_VEC_SQRT) {
+        if ((jc->local_cond_written & (1U << v->aux_locals[0])) != 0) {
+            vec_wmask |= (1ULL << v->aux_locals[0]);
+        }
+    }
+
     /* Common normal exit (vec_done): patch early-exit fault guards here */
     for (int i = 0; i < n_early; i++) {
         a_skip_end_cbnz(a, sk_early_exit[i], X_TMP0);
@@ -6386,6 +6710,7 @@ a_emit_vec_preloop(Arm64Asm *a, const AngeloJitCode *jc, const AJVecSpec *v, int
         a_store_local(a, jc, v->aux_locals[4], 26);
         a_store_local(a, jc, v->aux_locals[5], 27);
     }
+    a_emit_mark_written(a, vec_wmask);
     if (lid >= 0) {
         a_str(a, 0, X_CTX, offsetof(AngeloJitCtx, inner_start) + (size_t)d * 8U);
         a_str(a, 2, X_CTX, offsetof(AngeloJitCtx, inner_len)   + (size_t)d * 8U);
@@ -6410,6 +6735,7 @@ a_emit_vec_preloop(Arm64Asm *a, const AngeloJitCode *jc, const AJVecSpec *v, int
         a_store_local(a, jc, v->aux_locals[4], 26);
         a_store_local(a, jc, v->aux_locals[5], 27);
     }
+    a_emit_mark_written(a, vec_wmask);
     if (lid >= 0) {
         a_str(a, 0, X_CTX, offsetof(AngeloJitCtx, inner_start) + (size_t)d * 8U);
         a_str(a, 2, X_CTX, offsetof(AngeloJitCtx, inner_len)   + (size_t)d * 8U);
@@ -6753,6 +7079,18 @@ a_emit_pure_alu_unroll4(Arm64Asm *a, const AngeloJitCode *jc, PyCodeObject *code
     int sk_scalar[8];
     int n_sk_scalar = 0;
 
+    uint64_t alu_wmask = 0;
+    if (!is_func && !p->is_for_range) {
+        if ((jc->local_cond_written & (1U << p->iv_local)) != 0) {
+            alu_wmask |= (1ULL << p->iv_local);
+        }
+        for (int w = 0; w < p->n_written; w++) {
+            if ((jc->local_cond_written & (1U << p->written_locs[w])) != 0) {
+                alu_wmask |= (1ULL << p->written_locs[w]);
+            }
+        }
+    }
+
     if (p->is_for_range) {
         /* Hoist ALL range-safety checks ONCE before u_hdr:
          *   step == 1 && len >= uf && start >= 0 && start + len <= 2^50
@@ -6785,6 +7123,13 @@ a_emit_pure_alu_unroll4(Arm64Asm *a, const AngeloJitCode *jc, PyCodeObject *code
         }
         a_cmp_imm(a, iv_pin, 0);
         sk_scalar[n_sk_scalar++] = a_skip_begin(a); /* LT -> scalar */
+        /* Initial trip-count check BEFORE u4_hdr: branch directly to scalar when
+         * rem < uf so `while True: ... if not (i < lim): break` ALWAYS executes >= 1
+         * iteration even when initial iv >= lim! */
+        a_sub(a, X_TMP0, 6, iv_pin);
+        if (p->cmp_inclusive) a_add_imm(a, X_TMP0, X_TMP0, 1);
+        a_cmp_imm(a, X_TMP0, (uint32_t)uf);
+        sk_scalar[n_sk_scalar++] = a_skip_begin(a); /* LT -> scalar */
     }
 
     int u4_hdr = a->len;
@@ -6793,12 +7138,6 @@ a_emit_pure_alu_unroll4(Arm64Asm *a, const AngeloJitCode *jc, PyCodeObject *code
     if (p->is_for_range) {
         a_cmp_imm(a, X_RLEN, (uint32_t)uf);
         sk_lt_u = a_skip_begin(a); /* LT -> scalar */
-    }
-    else {
-        a_sub(a, X_TMP0, 6, iv_pin);
-        if (p->cmp_inclusive) a_add_imm(a, X_TMP0, X_TMP0, 1);
-        a_cmp_imm(a, X_TMP0, (uint32_t)uf);
-        sk_lt_u = a_skip_begin(a); /* LT -> check rem <= 0 then scalar */
     }
 
     /* Coalesced periodic eval_breaker check once per uf iterations */
@@ -6809,7 +7148,15 @@ a_emit_pure_alu_unroll4(Arm64Asm *a, const AngeloJitCode *jc, PyCodeObject *code
     a_ldr(a, X_TMP0, X_TMP0, 0);
     a_ldr(a, X_TMP1, X_CTX, offsetof(AngeloJitCtx, expected_instr_ver));
     a_cmp(a, X_TMP0, X_TMP1);
-    a_bcond(a, CC_NE, brk_deopt_lbl);
+    if (!is_func && !p->is_for_range && alu_wmask != 0) {
+        int sk_brk_ok = a_skip_begin(a);
+        a_emit_mark_written(a, alu_wmask);
+        a_b(a, brk_deopt_lbl);
+        a_skip_end_bcond(a, sk_brk_ok, CC_EQ);
+    }
+    else {
+        a_bcond(a, CC_NE, brk_deopt_lbl);
+    }
     a_skip_end_bcond(a, sk_brk, CC_GT);
 
     if (!is_func) {
@@ -7076,18 +7423,52 @@ a_emit_pure_alu_unroll4(Arm64Asm *a, const AngeloJitCode *jc, PyCodeObject *code
         a_add_imm(a, iv_pin, X_RSTA, (uint32_t)(uf - 1));
         a_add_imm(a, X_RSTA, X_RSTA, (uint32_t)uf);
         a_sub_imm(a, X_RLEN, X_RLEN, (uint32_t)uf);
+        int back_rel = u4_hdr - a->len;
+        a_emit(a, 0x14000000U | ((uint32_t)back_rel & 0x03FFFFFFU));
     }
     else {
         a_add_imm(a, iv_pin, iv_pin, (uint32_t)uf);
+        a_sub(a, X_TMP0, 6, iv_pin);
+        if (p->cmp_inclusive) a_add_imm(a, X_TMP0, X_TMP0, 1);
+        a_cmp_imm(a, X_TMP0, (uint32_t)uf);
+        int back_rel = u4_hdr - a->len;
+        if (back_rel < -(1 << 18) || back_rel >= (1 << 18)) { a->err = 1; return; }
+        a_emit(a, 0x54000000U | (((uint32_t)back_rel & 0x7FFFFU) << 5) | (uint32_t)CC_GE);
+        /* Reached ONLY after >= 1 unrolled chunk has executed and rem < uf:
+         * if rem <= 0 -> exit loop directly without running an extra scalar iter! */
+        if (!is_func && alu_wmask != 0) {
+            a_mov(a, X_TMP3, X_TMP0);
+            a_emit_mark_written(a, alu_wmask);
+            a_cmp_imm(a, X_TMP3, 0);
+        }
+        else {
+            a_cmp_imm(a, X_TMP0, 0);
+        }
+        if (is_func) {
+            a_bcond(a, CC_LE, p->exit_pc);
+        }
+        else {
+            int sk_not_done = a_skip_begin(a);
+            a_mov_imm64(a, X_TMP0, p->exit_pc);
+            a_str(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, exit_pc));
+            a_b(a, LBL_LOOP_BREAK);
+            a_skip_end_bcond(a, sk_not_done, CC_GT);
+            a_b(a, scalar_lbl);
+        }
     }
-    int back_rel = u4_hdr - a->len;
-    a_emit(a, 0x14000000U | ((uint32_t)back_rel & 0x03FFFFFFU));
 
     /* OSR overflow-restore stub (out-of-line) */
     if (!is_func) {
         a_bind_special(a, LBL_U4_OVF_RESTORE);
         for (int w = 0; w < p->n_written; w++) {
             a_mov(a, jc->local_reg[p->written_locs[w]], save_regs[w]);
+        }
+        if (!p->is_for_range && alu_wmask != 0) {
+            a_ldr(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, locals_i64) + (size_t)p->iv_local * 8U);
+            a_cmp(a, iv_pin, X_TMP0);
+            int sk_no_ovf_mark = a_skip_begin(a);
+            a_emit_mark_written(a, alu_wmask);
+            a_skip_end_bcond(a, sk_no_ovf_mark, CC_EQ);
         }
         a_b(a, scalar_lbl);
     }
@@ -7102,25 +7483,12 @@ a_emit_pure_alu_unroll4(Arm64Asm *a, const AngeloJitCode *jc, PyCodeObject *code
         a_skip_end_bcond(a, sk_lt_u, CC_LT);
     }
     else {
-        /* Cold tail exit check (runs ONCE at loop end when rem < uf):
-         * if rem <= 0 -> exit loop directly without running an extra scalar iter! */
-        a_skip_end_bcond(a, sk_lt_u, CC_LT);
-        a_cmp_imm(a, X_TMP0, 0);
-        if (is_func) {
-            a_bcond(a, CC_LE, p->exit_pc);
-        }
-        else {
-            int sk_not_done = a_skip_begin(a);
-            a_mov_imm64(a, X_TMP0, p->exit_pc);
-            a_str(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, exit_pc));
-            a_b(a, LBL_LOOP_BREAK);
-            a_skip_end_bcond(a, sk_not_done, CC_GT);
-        }
         int sidx = 0;
         if (!p->lim_is_const) {
             a_skip_end_bcond(a, sk_scalar[sidx++], CC_LT);
             a_skip_end_bcond(a, sk_scalar[sidx++], CC_GT);
         }
+        a_skip_end_bcond(a, sk_scalar[sidx++], CC_LT);
         a_skip_end_bcond(a, sk_scalar[sidx++], CC_LT);
     }
 }
@@ -7589,6 +7957,16 @@ a_emit_outer_unroll4(Arm64Asm *a, const AngeloJitCode *jc, PyCodeObject *code)
     }
 }
 
+static inline int
+aj_loop_store_ok(const AngeloJitCode *jc, const AJStackVal *v, uint8_t dst)
+{
+    if (v->type == AJ_T_BOOL) return 1;
+    if (v->is_fresh && !v->is_local) return 1;
+    if (v->iter_src == 1 && dst == jc->iter_target_local[0]) return 1;
+    if (v->iter_src == 2 && dst == jc->iter_target_local[1]) return 1;
+    return 0;
+}
+
 /* Two-pass (pass 0 = analyze/type-infer, pass 1 = emit ARM64) for OSR loop [start_pc..end_pc). */
 static int
 aj_compile_loop_pass(
@@ -7705,6 +8083,7 @@ aj_compile_loop_pass(
         stk[0].type = (jc->loop_kind == AJ_LOOP_RANGE) ? AJ_T_INT : jc->iter_elem_type;
         stk[0].iv_loop_id = (jc->loop_kind == AJ_LOOP_RANGE && jc->outer_iv_local != 0xFF) ? 0 : -1;
         stk[0].is_fresh = (jc->loop_kind == AJ_LOOP_RANGE || jc->loop_kind == AJ_LOOP_SEQBUF) ? 1 : 0;
+        stk[0].iter_src = (jc->loop_kind == AJ_LOOP_LIST || jc->loop_kind == AJ_LOOP_TUPLE) ? 1 : 0;
         sreg[0] = 0;
         sp = 1;
         pc += aj_instr_size(bc[start_pc].op.code);
@@ -7721,6 +8100,7 @@ aj_compile_loop_pass(
         stk[0].type = jc->iter_elem_type; /* val1 = x (below TOS) */
         stk[0].iv_loop_id = -1;
         stk[0].is_fresh = (jc->iter0_sit_kind != AJ_SIT_LIST && jc->iter0_sit_kind != AJ_SIT_TUPLE) ? 1 : 0;
+        stk[0].iter_src = (jc->iter0_sit_kind == AJ_SIT_LIST || jc->iter0_sit_kind == AJ_SIT_TUPLE) ? 1 : 0;
         sreg[0] = 0;
         stk[1].type = AJ_T_INT;           /* val0 = i (TOS) */
         stk[1].iv_loop_id = -1;
@@ -7741,10 +8121,12 @@ aj_compile_loop_pass(
         stk[0].type = jc->iter1_elem_type; /* val1 = b (below TOS) */
         stk[0].iv_loop_id = -1;
         stk[0].is_fresh = (jc->iter1_sit_kind != AJ_SIT_LIST && jc->iter1_sit_kind != AJ_SIT_TUPLE) ? 1 : 0;
+        stk[0].iter_src = (jc->iter1_sit_kind == AJ_SIT_LIST || jc->iter1_sit_kind == AJ_SIT_TUPLE) ? 2 : 0;
         sreg[0] = 0;
         stk[1].type = jc->iter_elem_type;  /* val0 = a (TOS) */
         stk[1].iv_loop_id = -1;
         stk[1].is_fresh = (jc->iter0_sit_kind != AJ_SIT_LIST && jc->iter0_sit_kind != AJ_SIT_TUPLE) ? 1 : 0;
+        stk[1].iter_src = (jc->iter0_sit_kind == AJ_SIT_LIST || jc->iter0_sit_kind == AJ_SIT_TUPLE) ? 1 : 0;
         sreg[1] = (jc->iter_elem_type == jc->iter1_elem_type) ? 1 : 0;
         sp = 2;
         pc = p_unp + aj_instr_size(bc[p_unp].op.code);
@@ -7827,6 +8209,7 @@ aj_compile_loop_pass(
     }
 
     int reachable = 1;
+    int seen_branch_or_inner = 0;
     uint8_t is_tgt[AJ_MAX_BC_LEN + 1];
     memset(is_tgt, 0, (size_t)(region_len + 1));
     for (int spc = start_pc; spc < end_pc; ) {
@@ -7882,6 +8265,7 @@ aj_compile_loop_pass(
 
         /* Determine active enclosing loop & its rollback deopt label */
         int cur_lid = aj_find_enclosing_lid(jc, pc);
+        if (cur_lid >= 0 || is_tgt[rel]) seen_branch_or_inner = 1;
         int deopt_lbl = (cur_lid < 0) ? LBL_DEOPT_ROLLBACK : LBL_INNER_ROLLBACK(cur_lid);
 
         /* If pc is the header of an inner WHILE loop (!is_for_range), verify clean stack
@@ -8143,6 +8527,7 @@ aj_compile_loop_pass(
             if (arg >= jc->nlocals || sp < 1) return 0;
             AJStackVal v = stk[--sp];
             if (v.type != AJ_T_INT && v.type != AJ_T_FLOAT && v.type != AJ_T_BOOL) return 0;
+            if (!aj_loop_store_ok(jc, &v, arg)) return 0;
             if (jc->local_types[arg] == AJ_T_UNDEF) {
                 jc->local_types[arg] = v.type;
             }
@@ -8150,9 +8535,17 @@ aj_compile_loop_pass(
                 return 0;
             }
             jc->local_written[arg] = 1;
+            if (a == NULL && jc->loop_kind != AJ_LOOP_WHILE && !seen_branch_or_inner &&
+                arg != jc->iter_target_local[0] && arg != jc->iter_target_local[1])
+            {
+                jc->local_always_written |= (1U << arg);
+            }
             AJ_RECORD_LOCAL_STORE(pc, arg);
             if (a != NULL) {
                 a_store_local(a, jc, arg, sreg[sp]);
+                if ((jc->local_cond_written & (1U << arg)) != 0) {
+                    a_emit_mark_written(a, 1ULL << arg);
+                }
             }
             break;
         }
@@ -8162,11 +8555,22 @@ aj_compile_loop_pass(
             if (st >= jc->nlocals || ld >= jc->nlocals || sp < 1) return 0;
             AJStackVal v = stk[--sp];
             if (v.type != AJ_T_INT && v.type != AJ_T_FLOAT && v.type != AJ_T_BOOL) return 0;
+            if (!aj_loop_store_ok(jc, &v, st)) return 0;
             if (jc->local_types[st] == AJ_T_UNDEF) jc->local_types[st] = v.type;
             else if (jc->local_types[st] != v.type) return 0;
             jc->local_written[st] = 1;
+            if (a == NULL && jc->loop_kind != AJ_LOOP_WHILE && !seen_branch_or_inner &&
+                st != jc->iter_target_local[0] && st != jc->iter_target_local[1])
+            {
+                jc->local_always_written |= (1U << st);
+            }
             AJ_RECORD_LOCAL_STORE(pc, st);
-            if (a != NULL) a_store_local(a, jc, st, sreg[sp]);
+            if (a != NULL) {
+                a_store_local(a, jc, st, sreg[sp]);
+                if ((jc->local_cond_written & (1U << st)) != 0) {
+                    a_emit_mark_written(a, 1ULL << st);
+                }
+            }
 
             uint8_t lt = jc->local_types[ld];
             if (lt == AJ_T_UNDEF) return 0;
@@ -8238,11 +8642,22 @@ aj_compile_loop_pass(
             for (int k = 0; k < 2; k++) {
                 AJStackVal v = stk[--sp];
                 if (v.type != AJ_T_INT && v.type != AJ_T_FLOAT && v.type != AJ_T_BOOL) return 0;
+                if (!aj_loop_store_ok(jc, &v, pair[k])) return 0;
                 if (jc->local_types[pair[k]] == AJ_T_UNDEF) jc->local_types[pair[k]] = v.type;
                 else if (jc->local_types[pair[k]] != v.type) return 0;
                 jc->local_written[pair[k]] = 1;
+                if (a == NULL && jc->loop_kind != AJ_LOOP_WHILE && !seen_branch_or_inner &&
+                    pair[k] != jc->iter_target_local[0] && pair[k] != jc->iter_target_local[1])
+                {
+                    jc->local_always_written |= (1U << pair[k]);
+                }
                 AJ_RECORD_LOCAL_STORE(pc, pair[k]);
-                if (a != NULL) a_store_local(a, jc, pair[k], sreg[sp]);
+                if (a != NULL) {
+                    a_store_local(a, jc, pair[k], sreg[sp]);
+                    if ((jc->local_cond_written & (1U << pair[k])) != 0) {
+                        a_emit_mark_written(a, 1ULL << pair[k]);
+                    }
+                }
             }
             break;
         }
@@ -8265,12 +8680,14 @@ aj_compile_loop_pass(
                 stk[sp].type = AJ_T_INT;
                 stk[sp].is_const_i64 = 1;
                 stk[sp].const_i64 = iv;
+                stk[sp].is_fresh = _PY_IS_SMALL_INT(iv) ? 1 : 0;
                 sreg[sp] = next_x;
                 if (a != NULL) a_mov_imm64(a, next_x, iv);
             }
             else if (PyBool_Check(c)) {
                 if (next_x > 7) return 0;
                 stk[sp].type = AJ_T_BOOL;
+                stk[sp].is_fresh = 1;
                 sreg[sp] = next_x;
                 if (a != NULL) a_mov_imm64(a, next_x, (c == Py_True) ? 1 : 0);
             }
@@ -8442,7 +8859,9 @@ aj_compile_loop_pass(
                                 (base_op == NB_AND || base_op == NB_OR || base_op == NB_XOR))
                                ? AJ_T_BOOL : AJ_T_INT;
                 stk[sp].iv_loop_id = -1;
-                stk[sp].is_fresh = 1;
+                /* CPython long_rem / long_rshift(x, 0) may return lhs itself (preserving `is`
+                 * identity when |a|<|b| with multi-digit operands or a <= -2^30 for >> 0). */
+                stk[sp].is_fresh = (base_op != NB_REMAINDER && base_op != NB_RSHIFT) ? 1 : 0;
                 /* Track loop-invariant affine expressions: base + iv, iv + base, iv +/- const */
                 if (stk[sp].type == AJ_T_INT) {
                     if (base_op == NB_ADD && lhs.iv_loop_id >= 0 &&
@@ -8519,6 +8938,7 @@ aj_compile_loop_pass(
                            (bc[next_pc].op.code == POP_JUMP_IF_FALSE ||
                             bc[next_pc].op.code == POP_JUMP_IF_TRUE));
             if (fused_j) {
+                seen_branch_or_inner = 1;
                 uint8_t jop = bc[next_pc].op.code;
                 int jsz = aj_instr_size(jop);
                 int target_pc = next_pc + jsz + (int)bc[next_pc].op.arg;
@@ -9008,6 +9428,7 @@ aj_compile_loop_pass(
             AJStackVal val = stk[sp - 2];
             if (owner.type != AJ_T_SLOT_OBJ) return 0;
             if (val.type != AJ_T_FLOAT && val.type != AJ_T_INT) return 0;
+            if (!(val.is_fresh && !val.is_local)) return 0;
             uint32_t slot_tp_ver = read_u32(&bc[pc + 2].cache);
             uint16_t slot_off = bc[pc + 4].cache;
             PyObject *sobj = frame->localsplus[owner.local_idx];
@@ -9019,8 +9440,16 @@ aj_compile_loop_pass(
             }
             int sidx = aj_get_or_add_slot(jc, owner.local_idx, slot_tp_ver, slot_off, val.type, 1);
             if (sidx < 0) return 0;
+            if (a == NULL && jc->loop_kind != AJ_LOOP_WHILE && !seen_branch_or_inner) {
+                jc->slot_always_written |= (uint8_t)(1U << sidx);
+            }
             AJ_RECORD_SLOT_STORE(pc, sidx);
-            if (a != NULL) a_store_slot(a, jc, sidx, sreg[sp - 2]);
+            if (a != NULL) {
+                a_store_slot(a, jc, sidx, sreg[sp - 2]);
+                if ((jc->slot_cond_written & (1U << sidx)) != 0) {
+                    a_emit_mark_written(a, 1ULL << (32 + sidx));
+                }
+            }
             sp -= 2;
             break;
         }
@@ -9030,8 +9459,10 @@ aj_compile_loop_pass(
             if (stk[sp - 1].type != AJ_T_SLOT_OBJ) return 0;
             uint8_t sloc = stk[sp - 1].local_idx;
             uint32_t tp_ver = read_u32(&bc[pc + 2].cache);
+            PyObject *sobj = frame->localsplus[sloc];
+            if (tp_ver == 0 || sobj == NULL || Py_TYPE(sobj)->tp_version_tag != tp_ver) return 0;
             PyObject *descr = read_obj(&bc[pc + 6].cache);
-            if (tp_ver == 0 || descr == NULL || !PyFunction_Check(descr)) return 0;
+            if (descr == NULL || !PyFunction_Check(descr)) return 0;
             PyFunctionObject *callee = (PyFunctionObject *)descr;
             int gidx = aj_get_or_add_guard(jc, sloc, tp_ver, callee);
             if (gidx < 0) return 0;
@@ -9167,10 +9598,12 @@ aj_compile_loop_pass(
                 int ret_src_reg = -1;
                 int callee_faulted = 0;
                 int callee_uses_globals = 0;
+                int caller_always_wr = (jc->loop_kind != AJ_LOOP_WHILE &&
+                                        !seen_branch_or_inner && cur_lid < 0);
                 if (!aj_inline_leaf_callable(jc, tstate, frame, mg->callee_func,
                                              has_self, mg->self_local, nargs,
                                              &stk[mpos + 2], &sreg[mpos + 2],
-                                             rx, rd, a, &ms->inl, deopt_lbl,
+                                             rx, rd, caller_always_wr, a, &ms->inl, deopt_lbl,
                                              &retv, &ret_src_reg, &callee_faulted,
                                              &callee_uses_globals))
                 {
@@ -9315,6 +9748,7 @@ aj_compile_loop_pass(
             memset(&stk[sp], 0, sizeof(AJStackVal));
             stk[sp].type = AJ_T_INT;
             stk[sp].iv_loop_id = (il->iv_local != 0xFF) ? (int8_t)(1 + lid) : -1;
+            stk[sp].is_fresh = 1;
             sreg[sp] = next_x;
             sp++;
             break;
@@ -9322,6 +9756,7 @@ aj_compile_loop_pass(
 
         case POP_JUMP_IF_FALSE:
         case POP_JUMP_IF_TRUE: {
+            seen_branch_or_inner = 1;
             if (sp < 1) return 0;
             AJStackVal cond = stk[--sp];
             int cr = sreg[sp];
@@ -9379,6 +9814,7 @@ aj_compile_loop_pass(
         }
 
         case JUMP_FORWARD: {
+            seen_branch_or_inner = 1;
             int target_pc = pc + sz + (int)arg;
             if (target_pc >= end_pc) {
                 if (sp != 0) return 0;
@@ -9402,6 +9838,7 @@ aj_compile_loop_pass(
 
         case JUMP_BACKWARD:
         case JUMP_BACKWARD_NO_INTERRUPT: {
+            seen_branch_or_inner = 1;
             int target_pc = pc + sz - (int)arg;
             if (target_pc == start_pc) {
                 if (sp != 0) return 0;
@@ -9471,6 +9908,23 @@ aj_compile_loop_pass(
                 for (int i = 0; i < jc->nslots; i++) {
                     il->slot_snap[i] = (jc->slots[i].written && slot_first_store[1 + li][i] <= max_fault[1 + li]) ? 1 : 0;
                 }
+            }
+        }
+
+        /* Compute dynamic written_mask sets for conditionally written locals/slots */
+        jc->local_cond_written = 0;
+        for (int i = 0; i < jc->nlocals; i++) {
+            if (jc->local_written[i] &&
+                i != jc->iter_target_local[0] && i != jc->iter_target_local[1] &&
+                (jc->local_always_written & (1U << i)) == 0)
+            {
+                jc->local_cond_written |= (1U << i);
+            }
+        }
+        jc->slot_cond_written = 0;
+        for (int i = 0; i < jc->nslots; i++) {
+            if (jc->slots[i].written && (jc->slot_always_written & (1U << i)) == 0) {
+                jc->slot_cond_written |= (uint8_t)(1U << i);
             }
         }
 
@@ -9680,7 +10134,7 @@ aj_compile_loop(PyThreadState *tstate, PyCodeObject *code, _PyInterpreterFrame *
         _PyListIterObject *lit = (_PyListIterObject *)it;
         if (lit->it_seq == NULL || !PyList_CheckExact(lit->it_seq)) return NULL;
         Py_ssize_t sz = PyList_GET_SIZE(lit->it_seq);
-        if (lit->it_index >= sz) return NULL;
+        if (sz <= 0 || (size_t)lit->it_index >= (size_t)sz) return NULL;
         PyObject *e = PyList_GET_ITEM(lit->it_seq, lit->it_index);
         if (PyFloat_CheckExact(e)) iter_elem_type = AJ_T_FLOAT;
         else if (PyLong_CheckExact(e)) iter_elem_type = AJ_T_INT;
@@ -9701,7 +10155,7 @@ aj_compile_loop(PyThreadState *tstate, PyCodeObject *code, _PyInterpreterFrame *
         _PyTupleIterObject *tit = (_PyTupleIterObject *)it;
         if (tit->it_seq == NULL || !PyTuple_CheckExact(tit->it_seq)) return NULL;
         Py_ssize_t sz = PyTuple_GET_SIZE(tit->it_seq);
-        if (tit->it_index >= sz) return NULL;
+        if (sz <= 0 || (size_t)tit->it_index >= (size_t)sz) return NULL;
         PyObject *e = PyTuple_GET_ITEM(tit->it_seq, tit->it_index);
         if (PyFloat_CheckExact(e)) iter_elem_type = AJ_T_FLOAT;
         else if (PyLong_CheckExact(e)) iter_elem_type = AJ_T_INT;
@@ -9758,6 +10212,8 @@ aj_compile_loop(PyThreadState *tstate, PyCodeObject *code, _PyInterpreterFrame *
     jc->target_instr = target_instr;
     jc->exhausted_pc = exhausted_pc;
     jc->outer_iv_local = 0xFF;
+    jc->iter_target_local[0] = 0xFF;
+    jc->iter_target_local[1] = 0xFF;
     jc->hoist_pyfloat_reg = -1;
     jc->hoist_pylong_reg = -1;
     for (int i = 0; i < AJ_MAX_LOCALS; i++) jc->local_reg[i] = -1;
@@ -9847,7 +10303,8 @@ aj_compile_loop(PyThreadState *tstate, PyCodeObject *code, _PyInterpreterFrame *
     }
     void *exec_mem = NULL;
     if (ok) {
-        exec_mem = aj_emit_to_exec(a->insns, (size_t)a->len, &jc->code_bytes);
+        exec_mem = aj_emit_to_exec(a->insns, (size_t)a->len, &jc->code_bytes,
+                                   &jc->slab, &jc->slab_gen);
     }
     PyMem_RawFree(a);
     if (exec_mem == NULL) {
@@ -9856,7 +10313,7 @@ aj_compile_loop(PyThreadState *tstate, PyCodeObject *code, _PyInterpreterFrame *
     }
     jc->entry = (AngeloJitEntryFn)exec_mem;
     jc->compiled = 1;
-    g_stat_loops_compiled++;
+    aj_stat_inc(&g_stat_loops_compiled);
     return jc;
 }
 
@@ -9956,16 +10413,24 @@ aj_compile_func_pass(
                 }
             }
             a_bl(a, LBL_FUNC_INNER);
-            /* Inner returns result in x0/d0, status in x1 (0=OK, 1=DEOPT) */
+            /* Inner returns result in x0/d0, status in x1 (0=OK fresh, 1=DEOPT, >=2=OK origin=x1-2) */
+            a_cmp_imm(a, 1, 1);
             int sk_deopt = a_skip_begin(a);
+            a_mov_imm64(a, X_TMP0, -1);
+            int sk_fresh = a_skip_begin(a);
+            a_sub_imm(a, X_TMP0, 1, 2);
+            a_skip_end_cbz(a, sk_fresh, 1);
+            a_str(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, ret_origin));
             if (jc->ret_type == AJ_T_FLOAT) {
                 a_str_d(a, 0, X_CTX, offsetof(AngeloJitCtx, ret_f64));
             }
             else if (jc->ret_type != AJ_T_NONE) {
                 a_str(a, 0, X_CTX, offsetof(AngeloJitCtx, ret_i64));
             }
-            a_skip_end_cbnz(a, sk_deopt, 1);
-            a_mov(a, 0, 1); /* return status */
+            a_mov_imm64(a, 0, 0); /* return status = 0 (OK) */
+            a_emit_loop_epilogue_ret(a);
+            a_skip_end_bcond(a, sk_deopt, CC_EQ);
+            a_mov_imm64(a, 0, 1); /* return status = 1 (DEOPT) */
             a_emit_loop_epilogue_ret(a);
 
             /* Inner native recursive function */
@@ -10184,6 +10649,7 @@ aj_compile_func_pass(
             memset(&stk[sp], 0, sizeof(AJStackVal));
             stk[sp].type = lt;
             stk[sp].local_idx = arg;
+            stk[sp].origin = (lt == AJ_T_BOOL) ? -1 : jc->func_local_origin[arg];
             if (lt == AJ_T_FLOAT) {
                 if (next_d > 7) return 0;
                 sreg[sp] = next_d;
@@ -10210,6 +10676,7 @@ aj_compile_func_pass(
                 memset(&stk[sp], 0, sizeof(AJStackVal));
                 stk[sp].type = lt;
                 stk[sp].local_idx = idx;
+                stk[sp].origin = (lt == AJ_T_BOOL) ? -1 : jc->func_local_origin[idx];
                 if (lt == AJ_T_FLOAT) {
                     if (next_d > 7) return 0;
                     sreg[sp] = next_d++;
@@ -10231,6 +10698,11 @@ aj_compile_func_pass(
             if (v.type != AJ_T_INT && v.type != AJ_T_FLOAT && v.type != AJ_T_BOOL) return 0;
             if (jc->local_types[arg] == AJ_T_UNDEF) jc->local_types[arg] = v.type;
             else if (jc->local_types[arg] != v.type) return 0;
+            if (a == NULL) {
+                int16_t vo = (v.type == AJ_T_BOOL) ? -1 : v.origin;
+                if (jc->func_local_origin[arg] == -3) jc->func_local_origin[arg] = vo;
+                else if (jc->func_local_origin[arg] != vo) jc->func_local_origin[arg] = -2;
+            }
             jc->local_written[arg] = 1;
             def_locals |= (1U << arg);
             if (a != NULL) a_store_local(a, jc, arg, sreg[sp]);
@@ -10244,6 +10716,11 @@ aj_compile_func_pass(
             if (v.type != AJ_T_INT && v.type != AJ_T_FLOAT && v.type != AJ_T_BOOL) return 0;
             if (jc->local_types[sidx] == AJ_T_UNDEF) jc->local_types[sidx] = v.type;
             else if (jc->local_types[sidx] != v.type) return 0;
+            if (a == NULL) {
+                int16_t vo = (v.type == AJ_T_BOOL) ? -1 : v.origin;
+                if (jc->func_local_origin[sidx] == -3) jc->func_local_origin[sidx] = vo;
+                else if (jc->func_local_origin[sidx] != vo) jc->func_local_origin[sidx] = -2;
+            }
             jc->local_written[sidx] = 1;
             def_locals |= (1U << sidx);
             if (a != NULL) a_store_local(a, jc, sidx, sreg[sp]);
@@ -10259,6 +10736,7 @@ aj_compile_func_pass(
             memset(&stk[sp], 0, sizeof(AJStackVal));
             stk[sp].type = lt;
             stk[sp].local_idx = lidx;
+            stk[sp].origin = (lt == AJ_T_BOOL) ? -1 : jc->func_local_origin[lidx];
             if (lt == AJ_T_FLOAT) {
                 if (rd > 7) return 0;
                 sreg[sp] = rd;
@@ -10282,6 +10760,11 @@ aj_compile_func_pass(
                 if (v.type != AJ_T_INT && v.type != AJ_T_FLOAT && v.type != AJ_T_BOOL) return 0;
                 if (jc->local_types[pair[k]] == AJ_T_UNDEF) jc->local_types[pair[k]] = v.type;
                 else if (jc->local_types[pair[k]] != v.type) return 0;
+                if (a == NULL) {
+                    int16_t vo = (v.type == AJ_T_BOOL) ? -1 : v.origin;
+                    if (jc->func_local_origin[pair[k]] == -3) jc->func_local_origin[pair[k]] = vo;
+                    else if (jc->func_local_origin[pair[k]] != vo) jc->func_local_origin[pair[k]] = -2;
+                }
                 jc->local_written[pair[k]] = 1;
                 def_locals |= (1U << pair[k]);
                 if (a != NULL) a_store_local(a, jc, pair[k], sreg[sp]);
@@ -10293,6 +10776,7 @@ aj_compile_func_pass(
             if (sp < 1) return 0;
             AJStackVal *v = &stk[sp - 1];
             v->is_const_i64 = 0;
+            v->origin = -1;
             if (v->type == AJ_T_FLOAT) {
                 if (a != NULL) a_fneg(a, sreg[sp - 1], sreg[sp - 1]);
             }
@@ -10312,9 +10796,9 @@ aj_compile_func_pass(
         case UNARY_INVERT: {
             if (sp < 1) return 0;
             AJStackVal *v = &stk[sp - 1];
+            if (v->type != AJ_T_INT) return 0;
             v->is_const_i64 = 0;
-            if (v->type != AJ_T_INT && v->type != AJ_T_BOOL) return 0;
-            v->type = AJ_T_INT;
+            v->origin = -1;
             if (a != NULL) a_mvn(a, sreg[sp - 1], sreg[sp - 1]);
             break;
         }
@@ -10323,6 +10807,7 @@ aj_compile_func_pass(
             if (sp < 1) return 0;
             AJStackVal v = stk[sp - 1];
             stk[sp - 1].is_const_i64 = 0;
+            stk[sp - 1].origin = -1;
             if (v.type == AJ_T_INT || v.type == AJ_T_BOOL) {
                 if (a != NULL) {
                     a_cmp_imm(a, sreg[sp - 1], 0);
@@ -10349,6 +10834,7 @@ aj_compile_func_pass(
             if (sp < 1) return 0;
             AJStackVal v = stk[sp - 1];
             stk[sp - 1].is_const_i64 = 0;
+            stk[sp - 1].origin = -1;
             if (v.type == AJ_T_BOOL) {
                 /* already 0 or 1 */
             }
@@ -10383,6 +10869,7 @@ aj_compile_func_pass(
             if (aj_unbox_f64(c, &dv)) {
                 if (next_d > 7) return 0;
                 stk[sp].type = AJ_T_FLOAT;
+                stk[sp].origin = (int16_t)(1024 + (int)arg);
                 sreg[sp] = next_d;
                 if (a != NULL) a_mov_f64(a, next_d, dv);
             }
@@ -10391,12 +10878,14 @@ aj_compile_func_pass(
                 stk[sp].type = AJ_T_INT;
                 stk[sp].is_const_i64 = 1;
                 stk[sp].const_i64 = iv;
+                stk[sp].origin = _PY_IS_SMALL_INT(iv) ? -1 : (int16_t)(1024 + (int)arg);
                 sreg[sp] = next_x;
                 if (a != NULL) a_mov_imm64(a, next_x, iv);
             }
             else if (PyBool_Check(c)) {
                 if (next_x > 7) return 0;
                 stk[sp].type = AJ_T_BOOL;
+                stk[sp].origin = -1;
                 sreg[sp] = next_x;
                 if (a != NULL) a_mov_imm64(a, next_x, (c == Py_True) ? 1 : 0);
             }
@@ -10461,6 +10950,7 @@ aj_compile_func_pass(
             stk[sp].src_kind = AJ_SRC_GLOBAL;
             stk[sp].src_idx = (uint8_t)gi;
             stk[sp].intrinsic_id = gs->intrinsic_id;
+            stk[sp].origin = (vt == AJ_T_BOOL) ? -1 : -2;
             if (vt == AJ_T_FLOAT) {
                 if (next_d > 7) return 0;
                 sreg[sp] = next_d;
@@ -10505,6 +10995,7 @@ aj_compile_func_pass(
             stk[sp].src_kind = AJ_SRC_GLOBAL;
             stk[sp].src_idx = (uint8_t)gi;
             stk[sp].intrinsic_id = gs->intrinsic_id;
+            stk[sp].origin = (vt == AJ_T_BOOL) ? -1 : -2;
             if (vt == AJ_T_FLOAT) {
                 if (next_d > 7) return 0;
                 sreg[sp] = next_d;
@@ -10617,6 +11108,14 @@ aj_compile_func_pass(
                 {
                     return 0;
                 }
+                int intr_fresh = (retv.type == AJ_T_BOOL ||
+                                  iid == AJ_INT_LEN || iid == AJ_INT_MATH_SQRT ||
+                                  iid == AJ_INT_MATH_FABS || iid == AJ_INT_MATH_FMA ||
+                                  ((iid == AJ_INT_MATH_FLOOR || iid == AJ_INT_MATH_CEIL ||
+                                    iid == AJ_INT_MATH_TRUNC || iid == AJ_INT_INT) &&
+                                   nargs == 1 && stk[fpos + 2].type != AJ_T_INT) ||
+                                  (iid == AJ_INT_FLOAT && nargs == 1 && stk[fpos + 2].type != AJ_T_FLOAT));
+                retv.origin = intr_fresh ? -1 : -2;
                 sp = fpos;
                 stk[sp] = retv;
                 sreg[sp] = rreg;
@@ -10681,15 +11180,17 @@ aj_compile_func_pass(
                 for (int i = 0; i < fx; i++) a_fmov(a, i, D_TMP0 + i);
 
                 a_bl(a, LBL_FUNC_INNER);
-                /* Check deopt sentinel in x1 BEFORE restoring stack (if deopt, fix SP!) */
+                /* Check deopt sentinel (x1 == 1) BEFORE restoring stack (if deopt, fix SP!) */
                 if (spill_bytes > 0) {
+                    a_cmp_imm(a, 1, 1);
                     int sk_ok = a_skip_begin(a);
                     a_add_imm(a, X_SP, X_SP, (uint32_t)spill_bytes);
                     a_b(a, LBL_FUNC_DEOPT);
-                    a_skip_end_cbz(a, sk_ok, 1);
+                    a_skip_end_bcond(a, sk_ok, CC_NE);
                 }
                 else {
-                    a_cbnz(a, 1, LBL_FUNC_DEOPT);
+                    a_cmp_imm(a, 1, 1);
+                    a_bcond(a, CC_EQ, LBL_FUNC_DEOPT);
                 }
                 /* Stash result into X_TMP6 / D_TMP3 while restoring live stack */
                 if (jc->ret_type == AJ_T_FLOAT) a_fmov(a, D_TMP3, 0);
@@ -10719,6 +11220,7 @@ aj_compile_func_pass(
                 sp = fpos;
                 memset(&stk[sp], 0, sizeof(AJStackVal));
                 stk[sp].type = jc->ret_type;
+                stk[sp].origin = (jc->ret_type == AJ_T_BOOL) ? -1 : -2;
                 sreg[sp] = dst;
                 sp++;
             }
@@ -10733,6 +11235,7 @@ aj_compile_func_pass(
                 sp = fpos;
                 memset(&stk[sp], 0, sizeof(AJStackVal));
                 stk[sp].type = jc->ret_type;
+                stk[sp].origin = (jc->ret_type == AJ_T_BOOL) ? -1 : -2;
                 sreg[sp] = dst;
                 sp++;
             }
@@ -10773,6 +11276,7 @@ aj_compile_func_pass(
                 }
                 memset(&stk[sp], 0, sizeof(AJStackVal));
                 stk[sp].type = AJ_T_FLOAT;
+                stk[sp].origin = -1;
                 sreg[sp] = dst_d;
                 sp++;
             }
@@ -10789,6 +11293,9 @@ aj_compile_func_pass(
                 stk[sp].type = (lhs.type == AJ_T_BOOL && rhs.type == AJ_T_BOOL &&
                                 (base_op == NB_AND || base_op == NB_OR || base_op == NB_XOR))
                                ? AJ_T_BOOL : AJ_T_INT;
+                /* CPython long_rem / long_rshift(x, 0) may return lhs itself (preserving `is`
+                 * identity); mark non-fresh so callers cannot observe wrong object identity. */
+                stk[sp].origin = (base_op != NB_REMAINDER && base_op != NB_RSHIFT) ? -1 : -2;
                 sreg[sp] = lr;
                 sp++;
             }
@@ -10881,6 +11388,7 @@ aj_compile_func_pass(
             }
             memset(&stk[sp], 0, sizeof(AJStackVal));
             stk[sp].type = AJ_T_BOOL;
+            stk[sp].origin = -1;
             sreg[sp] = dst_x;
             sp++;
             break;
@@ -11001,6 +11509,7 @@ aj_compile_func_pass(
             memset(&stk[sp], 0, sizeof(AJStackVal));
             stk[sp].type = AJ_T_INT;
             stk[sp].iv_loop_id = -1;
+            stk[sp].origin = -1;
             sreg[sp] = next_x;
             sp++;
             break;
@@ -11060,15 +11569,19 @@ aj_compile_func_pass(
             if (sp != 1) return 0;
             AJStackVal rv = stk[--sp];
             if (rv.type != AJ_T_INT && rv.type != AJ_T_FLOAT && rv.type != AJ_T_BOOL) return 0;
+            int16_t ro = (rv.type == AJ_T_BOOL) ? -1 : rv.origin;
+            if (ro == -2 || ro == -3) return 0; /* cannot prove exact `is` identity */
             if (jc->ret_type == AJ_T_UNDEF) jc->ret_type = rv.type;
             else if (jc->ret_type != rv.type) return 0;
             if (a != NULL) {
                 if (jc->is_recursive) {
                     if (rv.type == AJ_T_FLOAT) a_fmov(a, 0, sreg[0]);
                     else a_mov(a, 0, sreg[0]);
-                    a_mov_imm64(a, 1, 0);
+                    a_mov_imm64(a, 1, (ro < 0) ? 0 : (int64_t)(2 + ro));
                 }
                 else {
+                    a_mov_imm64(a, X_TMP0, (int64_t)ro);
+                    a_str(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, ret_origin));
                     if (rv.type == AJ_T_FLOAT) a_str_d(a, sreg[0], X_CTX, offsetof(AngeloJitCtx, ret_f64));
                     else a_str(a, sreg[0], X_CTX, offsetof(AngeloJitCtx, ret_i64));
                     a_mov_imm64(a, 0, 0);
@@ -11084,20 +11597,22 @@ aj_compile_func_pass(
             int64_t iv;
             double dv;
             if (aj_unbox_f64(c, &dv)) {
+                int16_t ro = (int16_t)(1024 + (int)arg);
                 if (jc->ret_type == AJ_T_UNDEF) jc->ret_type = AJ_T_FLOAT;
                 else if (jc->ret_type != AJ_T_FLOAT) return 0;
                 if (a != NULL) {
-                    if (jc->is_recursive) { a_mov_f64(a, 0, dv); a_mov_imm64(a, 1, 0); }
-                    else { a_mov_f64(a, D_TMP0, dv); a_str_d(a, D_TMP0, X_CTX, offsetof(AngeloJitCtx, ret_f64)); a_mov_imm64(a, 0, 0); }
+                    if (jc->is_recursive) { a_mov_f64(a, 0, dv); a_mov_imm64(a, 1, (int64_t)(2 + ro)); }
+                    else { a_mov_imm64(a, X_TMP0, (int64_t)ro); a_str(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, ret_origin)); a_mov_f64(a, D_TMP0, dv); a_str_d(a, D_TMP0, X_CTX, offsetof(AngeloJitCtx, ret_f64)); a_mov_imm64(a, 0, 0); }
                     a_b(a, LBL_FUNC_RET);
                 }
             }
             else if (aj_unbox_i64(c, &iv)) {
+                int16_t ro = _PY_IS_SMALL_INT(iv) ? -1 : (int16_t)(1024 + (int)arg);
                 if (jc->ret_type == AJ_T_UNDEF) jc->ret_type = AJ_T_INT;
                 else if (jc->ret_type != AJ_T_INT) return 0;
                 if (a != NULL) {
-                    if (jc->is_recursive) { a_mov_imm64(a, 0, iv); a_mov_imm64(a, 1, 0); }
-                    else { a_mov_imm64(a, X_TMP0, iv); a_str(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, ret_i64)); a_mov_imm64(a, 0, 0); }
+                    if (jc->is_recursive) { a_mov_imm64(a, 0, iv); a_mov_imm64(a, 1, (ro < 0) ? 0 : (int64_t)(2 + ro)); }
+                    else { a_mov_imm64(a, X_TMP0, (int64_t)ro); a_str(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, ret_origin)); a_mov_imm64(a, X_TMP0, iv); a_str(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, ret_i64)); a_mov_imm64(a, 0, 0); }
                     a_b(a, LBL_FUNC_RET);
                 }
             }
@@ -11107,7 +11622,7 @@ aj_compile_func_pass(
                 if (a != NULL) {
                     int64_t bv = (c == Py_True) ? 1 : 0;
                     if (jc->is_recursive) { a_mov_imm64(a, 0, bv); a_mov_imm64(a, 1, 0); }
-                    else { a_mov_imm64(a, X_TMP0, bv); a_str(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, ret_i64)); a_mov_imm64(a, 0, 0); }
+                    else { a_mov_imm64(a, X_TMP0, -1); a_str(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, ret_origin)); a_mov_imm64(a, X_TMP0, bv); a_str(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, ret_i64)); a_mov_imm64(a, 0, 0); }
                     a_b(a, LBL_FUNC_RET);
                 }
             }
@@ -11116,7 +11631,7 @@ aj_compile_func_pass(
                 else if (jc->ret_type != AJ_T_NONE) return 0;
                 if (a != NULL) {
                     if (jc->is_recursive) { a_mov_imm64(a, 1, 0); }
-                    else { a_mov_imm64(a, 0, 0); }
+                    else { a_mov_imm64(a, X_TMP0, -1); a_str(a, X_TMP0, X_CTX, offsetof(AngeloJitCtx, ret_origin)); a_mov_imm64(a, 0, 0); }
                     a_b(a, LBL_FUNC_RET);
                 }
             }
@@ -11243,16 +11758,61 @@ aj_compile_func(PyThreadState *tstate, PyCodeObject *code, _PyInterpreterFrame *
         return NULL;
     }
 
+    /* Pre-scan which locals are ever assigned in the function for exact `is` provenance */
+    uint32_t func_written_mask = 0;
+    _Py_CODEUNIT *fbc = _PyCode_CODE(code);
+    for (int spc = 0; spc < code_len; ) {
+        uint8_t sop = fbc[spc].op.code;
+        uint8_t sarg = fbc[spc].op.arg;
+        if (sop == EXTENDED_ARG) { PyMem_RawFree(jc); return NULL; }
+        if (sop == STORE_FAST && sarg < AJ_MAX_LOCALS) {
+            func_written_mask |= (1U << sarg);
+        }
+        else if (sop == STORE_FAST_LOAD_FAST && (sarg >> 4) < AJ_MAX_LOCALS) {
+            func_written_mask |= (1U << (sarg >> 4));
+        }
+        else if (sop == STORE_FAST_STORE_FAST) {
+            if ((sarg >> 4) < AJ_MAX_LOCALS) func_written_mask |= (1U << (sarg >> 4));
+            if ((sarg & 15) < AJ_MAX_LOCALS) func_written_mask |= (1U << (sarg & 15));
+        }
+        spc += aj_instr_size(sop);
+    }
+    for (int i = 0; i < AJ_MAX_LOCALS; i++) jc->func_local_origin[i] = -3;
+    for (int i = 0; i < jc->arg_count; i++) {
+        if (jc->local_types[i] == AJ_T_BOOL) {
+            jc->func_local_origin[i] = -1;
+        }
+        else if ((func_written_mask & (1U << i)) == 0) {
+            jc->func_local_origin[i] = (int16_t)i;
+        }
+        else {
+            jc->func_local_origin[i] = -2;
+        }
+    }
+
     AJFuncMergeScratch *ms = (AJFuncMergeScratch *)PyMem_RawMalloc(sizeof(AJFuncMergeScratch));
     if (ms == NULL) {
         PyMem_RawFree(jc);
         return NULL;
     }
 
-    if (!aj_compile_func_pass(jc, tstate, code, frame, NULL, ms)) {
-        PyMem_RawFree(ms);
-        PyMem_RawFree(jc);
-        return NULL;
+    /* Run pass 0 until func_local_origin reaches fixed point (handles loop back-edges). */
+    for (int iter = 0; iter < 4; iter++) {
+        int16_t prev_origin[AJ_MAX_LOCALS];
+        memcpy(prev_origin, jc->func_local_origin, sizeof(prev_origin));
+        if (!aj_compile_func_pass(jc, tstate, code, frame, NULL, ms)) {
+            PyMem_RawFree(ms);
+            PyMem_RawFree(jc);
+            return NULL;
+        }
+        if (memcmp(prev_origin, jc->func_local_origin, sizeof(prev_origin)) == 0) {
+            break;
+        }
+        if (iter == 3) {
+            PyMem_RawFree(ms);
+            PyMem_RawFree(jc);
+            return NULL;
+        }
     }
     /* Disallow FOR_ITER_RANGE inside recursive functions (ctx.inner_* is shared) */
     if (jc->is_recursive) {
@@ -11321,7 +11881,8 @@ aj_compile_func(PyThreadState *tstate, PyCodeObject *code, _PyInterpreterFrame *
     }
     void *exec_mem = NULL;
     if (ok) {
-        exec_mem = aj_emit_to_exec(a->insns, (size_t)a->len, &jc->code_bytes);
+        exec_mem = aj_emit_to_exec(a->insns, (size_t)a->len, &jc->code_bytes,
+                                   &jc->slab, &jc->slab_gen);
     }
     PyMem_RawFree(a);
     if (exec_mem == NULL) {
@@ -11330,7 +11891,7 @@ aj_compile_func(PyThreadState *tstate, PyCodeObject *code, _PyInterpreterFrame *
     }
     jc->entry = (AngeloJitEntryFn)exec_mem;
     jc->compiled = 1;
-    g_stat_funcs_compiled++;
+    aj_stat_inc(&g_stat_funcs_compiled);
     return jc;
 }
 
@@ -11358,6 +11919,9 @@ _PyAngeloJit_TryLoopOSR(
         return 0;
     }
     if (tstate->interp->eval_frame != NULL) {
+        if (jump_instr[1].cache == AJ_LOOP_WARMUP_DONE) {
+            jump_instr[1].cache = AJ_LOOP_WARMUP_INIT;
+        }
         return 0;
     }
 
@@ -11366,6 +11930,9 @@ _PyAngeloJit_TryLoopOSR(
         code->_co_monitoring != NULL ||
         _Py_atomic_load_uintptr_relaxed(&tstate->eval_breaker) != code->_co_instrumentation_version)
     {
+        if (jump_instr[1].cache == AJ_LOOP_WARMUP_DONE) {
+            jump_instr[1].cache = AJ_LOOP_WARMUP_INIT;
+        }
         return 0;
     }
 
@@ -11401,7 +11968,7 @@ _PyAngeloJit_TryLoopOSR(
         }
         PyMutex_Unlock(&g_jit_mutex);
         if (slot >= AJ_LOOP_TABLE_CAP) {
-            PyMem_RawFree(jc);
+            aj_free_code_now(jc);
             jump_instr[1].cache = AJ_LOOP_BLACKLIST;
             return 0;
         }
@@ -11418,7 +11985,8 @@ _PyAngeloJit_TryLoopOSR(
         if (jc->code != code || jc->co_version != code->co_version ||
             jc->jump_instr != jump_instr || jc->target_instr != target_instr)
         {
-            jump_instr[1].cache = AJ_LOOP_BLACKLIST;
+            /* Slot was recycled for another loop: allow clean re-warmup into a fresh slot */
+            jump_instr[1].cache = AJ_LOOP_WARMUP_INIT;
             return 0;
         }
     }
@@ -11469,6 +12037,8 @@ _PyAngeloJit_TryLoopOSR(
     ctx.py_true_obj  = (uintptr_t)Py_True;
     ctx.exit_pc = 0;
     ctx.deopt_lid = -1;
+    ctx.written_mask = 0;
+    for (int d = 0; d < AJ_MAX_NEST_DEPTH; d++) ctx.snap_written_mask[d] = 0;
 
     PyObject **sp = *stack_pointer_ptr;
     _PyRangeIterObject *rit = NULL;
@@ -11630,12 +12200,16 @@ _PyAngeloJit_TryLoopOSR(
         orig_iter_len = min_rem;
     }
 
-    /* Validate local object guards (local AJ_T_MODULE / AJ_T_INTRINSIC) */
+    /* Validate local object guards (local AJ_T_MODULE / AJ_T_INTRINSIC; ABA-safe) */
     for (int i = 0; i < jc->nlocal_obj_guards; i++) {
         const AJLocalObjGuard *lg = &jc->local_obj_guards[i];
         PyObject *lo = frame->localsplus[lg->local_idx];
-        if (lo == NULL || lo != lg->expected_obj) {
-            goto guard_miss;
+        if (lo == NULL) goto guard_miss;
+        if (lg->val_type == AJ_T_INTRINSIC) {
+            if (aj_classify_intrinsic(tstate, lo) != lg->intrinsic_id) goto guard_miss;
+        }
+        else {
+            if (lo != lg->expected_obj || !PyModule_CheckExact(lo)) goto guard_miss;
         }
     }
 
@@ -11658,8 +12232,11 @@ _PyAngeloJit_TryLoopOSR(
             if (!PyBool_Check(val)) goto guard_miss;
             ctx.derefs_i64[i] = (val == Py_True) ? 1 : 0;
         }
-        else if (ds->val_type == AJ_T_MODULE || ds->val_type == AJ_T_INTRINSIC) {
-            if (val != ds->expected_obj) goto guard_miss;
+        else if (ds->val_type == AJ_T_INTRINSIC) {
+            if (aj_classify_intrinsic(tstate, val) != ds->intrinsic_id) goto guard_miss;
+        }
+        else if (ds->val_type == AJ_T_MODULE) {
+            if (val != ds->expected_obj || !PyModule_CheckExact(val)) goto guard_miss;
         }
         else if (ds->val_type == AJ_T_PYFUNC) {
             if (val != ds->expected_obj || !PyFunction_Check(val)) goto guard_miss;
@@ -11736,10 +12313,14 @@ _PyAngeloJit_TryLoopOSR(
         for (int i = 0; i < jc->nglobals; i++) {
             const AJGlobalSpec *gs = &jc->globals[i];
             PyObject *val = NULL;
+            int fast_hit = 0;
             if (gs->kind == AJ_G_MODULE) {
                 if (gver_ok && gs->entry_idx < gdict->ma_keys->dk_nentries) {
                     PyDictUnicodeEntry *ep = &DK_UNICODE_ENTRIES(gdict->ma_keys)[gs->entry_idx];
-                    if (ep->me_key == gs->name) val = ep->me_value;
+                    if (ep->me_key == gs->name && ep->me_value != NULL) {
+                        val = ep->me_value;
+                        fast_hit = 1;
+                    }
                 }
                 if (val == NULL) {
                     if (!aj_dict_lookup_exact_unicode(gdict, gs->name, &val) || val == NULL) {
@@ -11750,7 +12331,10 @@ _PyAngeloJit_TryLoopOSR(
             else if (gs->kind == AJ_G_BUILTIN) {
                 if (gver_ok && bver_ok && gs->entry_idx < bdict->ma_keys->dk_nentries) {
                     PyDictUnicodeEntry *ep = &DK_UNICODE_ENTRIES(bdict->ma_keys)[gs->entry_idx];
-                    if (ep->me_key == gs->name) val = ep->me_value;
+                    if (ep->me_key == gs->name && ep->me_value != NULL) {
+                        val = ep->me_value;
+                        fast_hit = 1;
+                    }
                 }
                 if (val == NULL) {
                     if (!bdict_uni) goto guard_miss;
@@ -11780,7 +12364,10 @@ _PyAngeloJit_TryLoopOSR(
                     gs->entry_idx < mdict->ma_keys->dk_nentries)
                 {
                     PyDictUnicodeEntry *ep = &DK_UNICODE_ENTRIES(mdict->ma_keys)[gs->entry_idx];
-                    if (ep->me_key == gs->name) val = ep->me_value;
+                    if (ep->me_key == gs->name && ep->me_value != NULL) {
+                        val = ep->me_value;
+                        fast_hit = 1;
+                    }
                 }
                 if (val == NULL) {
                     if (!aj_dict_lookup_exact_unicode(mdict, gs->name, &val) || val == NULL) {
@@ -11800,8 +12387,15 @@ _PyAngeloJit_TryLoopOSR(
                 if (!PyBool_Check(val)) goto guard_miss;
                 ctx.globals_i64[i] = (val == Py_True) ? 1 : 0;
             }
-            else if (gs->val_type == AJ_T_MODULE || gs->val_type == AJ_T_INTRINSIC) {
-                if (val != gs->expected_obj) goto guard_miss;
+            else if (gs->val_type == AJ_T_INTRINSIC) {
+                /* Always re-classify: fast_hit only checks dict key version, so replacing
+                 * a dict value and reallocating an unrelated object at the same address
+                 * could otherwise fool a bare pointer match against expected_obj. */
+                (void)fast_hit;
+                if (aj_classify_intrinsic(tstate, val) != gs->intrinsic_id) goto guard_miss;
+            }
+            else if (gs->val_type == AJ_T_MODULE) {
+                if (!PyModule_CheckExact(val) || val != gs->expected_obj) goto guard_miss;
             }
             else if (gs->val_type == AJ_T_PYFUNC) {
                 if (val != gs->expected_obj || !PyFunction_Check(val)) goto guard_miss;
@@ -11835,45 +12429,36 @@ _PyAngeloJit_TryLoopOSR(
         }
     }
 
-    /* Unbox ALL active (read OR written) locals & record initial values (for unchanged-skip!) */
-    int64_t orig_i64[AJ_MAX_LOCALS];
-    double  orig_f64[AJ_MAX_LOCALS];
+    /* Unbox ALL active (read OR written) locals */
     for (int i = 0; i < jc->nlocals; i++) {
         if (!jc->local_read[i] && !jc->local_written[i]) continue;
         uint8_t lt = jc->local_types[i];
         PyObject *obj = frame->localsplus[i];
         if (lt == AJ_T_FLOAT) {
             if (!aj_unbox_f64(obj, &ctx.locals_f64[i])) goto guard_miss;
-            orig_f64[i] = ctx.locals_f64[i];
             for (int d = 0; d < AJ_MAX_NEST_DEPTH; d++) ctx.snap_f64[d][i] = ctx.locals_f64[i];
         }
         else if (lt == AJ_T_INT) {
             if (!aj_unbox_i64(obj, &ctx.locals_i64[i])) goto guard_miss;
-            orig_i64[i] = ctx.locals_i64[i];
             for (int d = 0; d < AJ_MAX_NEST_DEPTH; d++) ctx.snap_i64[d][i] = ctx.locals_i64[i];
         }
         else if (lt == AJ_T_BOOL) {
             if (obj == NULL || !PyBool_Check(obj)) goto guard_miss;
             ctx.locals_i64[i] = (obj == Py_True) ? 1 : 0;
-            orig_i64[i] = ctx.locals_i64[i];
             for (int d = 0; d < AJ_MAX_NEST_DEPTH; d++) ctx.snap_i64[d][i] = ctx.locals_i64[i];
         }
     }
 
-    /* Unbox promoted __slots__ fields & record initial values */
-    int64_t orig_si64[AJ_MAX_SLOTS];
-    double  orig_sf64[AJ_MAX_SLOTS];
+    /* Unbox promoted __slots__ fields */
     for (int i = 0; i < jc->nslots; i++) {
         PyObject *obj = frame->localsplus[jc->slots[i].local_idx];
         PyObject *sv = *(PyObject **)((char *)obj + jc->slots[i].slot_offset);
         if (jc->slots[i].val_type == AJ_T_FLOAT) {
             if (!aj_unbox_f64(sv, &ctx.slots_f64[i])) goto guard_miss;
-            orig_sf64[i] = ctx.slots_f64[i];
             for (int d = 0; d < AJ_MAX_NEST_DEPTH; d++) ctx.snap_sf64[d][i] = ctx.slots_f64[i];
         }
         else {
             if (!aj_unbox_i64(sv, &ctx.slots_i64[i])) goto guard_miss;
-            orig_si64[i] = ctx.slots_i64[i];
             for (int d = 0; d < AJ_MAX_NEST_DEPTH; d++) ctx.snap_si64[d][i] = ctx.slots_i64[i];
         }
     }
@@ -11914,6 +12499,19 @@ _PyAngeloJit_TryLoopOSR(
         }
         else {
             goto guard_miss;
+        }
+    }
+
+    /* Ensure iterated list is not mutated in-place if we write back iter_target_local from ob_item */
+    for (int s = 0; s < 2; s++) {
+        if (jc->iter_target_local[s] != 0xFF && iter_seq_objs[s] != NULL &&
+            PyList_CheckExact(iter_seq_objs[s]))
+        {
+            for (int ci = 0; ci < jc->nconts; ci++) {
+                if (jc->conts[ci].written && live_conts[ci] == iter_seq_objs[s]) {
+                    goto guard_miss;
+                }
+            }
         }
     }
 
@@ -11962,6 +12560,7 @@ _PyAngeloJit_TryLoopOSR(
      * that writeback after side effects is 100% infallible (zero OOM inconsistency)! */
     int ret_code = 0;
     PyObject *new_locals[AJ_MAX_LOCALS];
+    PyObject *iter_wb_objs[AJ_MAX_LOCALS];
     PyObject *new_slots[AJ_MAX_SLOTS];
     _PyRangeIterObject *new_iters[AJ_MAX_NEST_DEPTH];
     uint8_t local_skip[AJ_MAX_LOCALS];
@@ -11971,6 +12570,7 @@ _PyAngeloJit_TryLoopOSR(
     int64_t wb_si64[AJ_MAX_SLOTS];
     double  wb_sf64[AJ_MAX_SLOTS];
     memset(new_locals, 0, sizeof(new_locals));
+    memset(iter_wb_objs, 0, sizeof(iter_wb_objs));
     memset(new_slots, 0, sizeof(new_slots));
     memset(new_iters, 0, sizeof(new_iters));
     memset(local_skip, 0, sizeof(local_skip));
@@ -11987,6 +12587,7 @@ _PyAngeloJit_TryLoopOSR(
     if (any_cont_written) {
         for (int i = 0; i < jc->nlocals; i++) {
             if (!jc->local_written[i]) continue;
+            if (i == jc->iter_target_local[0] || i == jc->iter_target_local[1]) continue;
             uint8_t lt = jc->local_types[i];
             PyObject *cur = frame->localsplus[i];
             if (lt == AJ_T_FLOAT) {
@@ -12037,7 +12638,7 @@ _PyAngeloJit_TryLoopOSR(
 
     /* Execute native ARM64 loop! */
     jc->miss_count = 0;
-    g_stat_loop_entries++;
+    aj_stat_inc(&g_stat_loop_entries);
     int64_t status = jc->entry(&ctx);
 
     /* ALWAYS release all PEP 3118 buffer views immediately upon native loop exit
@@ -12058,26 +12659,50 @@ _PyAngeloJit_TryLoopOSR(
     const int snap_depth = use_inner_snap ? (int)deopt_il->depth : 0;
 
     if (status == AJ_STATUS_DEOPT_HEADER || status == AJ_STATUS_DEOPT_ROLLBACK || is_inner_deopt) {
-        g_stat_deopts++;
+        aj_stat_inc(&g_stat_deopts);
     }
 
-    /* Atomic two-phase writeback:
-     *   - When any_cont_written: fills pre-allocated boxes (0 allocations -> 100% infallible!).
-     *   - When !any_cont_written: allocates needed boxes before mutating frame/iter (OOM-safe!).
-     *   - Skips unchanged locals/slots (bit-exact for float) to preserve `is` identity! */
+    int64_t iter_consumed = (jc->loop_kind == AJ_LOOP_WHILE) ? 0 : (orig_iter_len - ctx.range_len);
+    uint64_t dyn_written = use_outer_snap ? ctx.snap_written_mask[0]
+                         : (use_inner_snap ? ctx.snap_written_mask[snap_depth] : ctx.written_mask);
+
+    /* Atomic two-phase writeback with exact Python `is` provenance:
+     *   - iter_target_local[0/1] writes back Py_NewRef(ob_item[last_idx]) directly.
+     *   - Provenance-based skip: skips ONLY locals/slots that were NOT written at runtime
+     *     (NEVER skips fresh arithmetic stores whose bits happen to equal the initial value!).
+     *   - When any_cont_written: fills pre-allocated boxes (0 allocations -> 100% infallible!). */
     for (int i = 0; i < jc->nlocals; i++) {
         if (!jc->local_written[i]) continue;
+        if (i == jc->iter_target_local[0] || i == jc->iter_target_local[1]) {
+            int islot = (i == jc->iter_target_local[0]) ? 0 : 1;
+            if (iter_consumed <= 0 || iter_seq_objs[islot] == NULL) {
+                local_skip[i] = 1;
+                Py_CLEAR(new_locals[i]);
+                continue;
+            }
+            Py_ssize_t last_idx = (islot == 0)
+                                  ? (Py_ssize_t)(ctx.range_start - 1)
+                                  : (Py_ssize_t)(ctx.iter1_start + iter_consumed - 1);
+            PyObject *seq = iter_seq_objs[islot];
+            iter_wb_objs[i] = PyList_CheckExact(seq)
+                              ? PyList_GET_ITEM(seq, last_idx)
+                              : PyTuple_GET_ITEM(seq, last_idx);
+            Py_CLEAR(new_locals[i]);
+            continue;
+        }
+        int was_written = (((jc->local_always_written & (1U << i)) != 0) && iter_consumed > 0) ||
+                          ((dyn_written & (1ULL << i)) != 0);
+        if (!was_written) {
+            local_skip[i] = 1;
+            Py_CLEAR(new_locals[i]);
+            continue;
+        }
         int snap = (use_outer_snap && jc->local_snap[i]) ||
                    (use_inner_snap && deopt_il->local_snap[i]);
         uint8_t lt = jc->local_types[i];
         if (lt == AJ_T_FLOAT) {
             double v = snap ? ctx.snap_f64[snap_depth][i] : ctx.locals_f64[i];
             wb_lf64[i] = v;
-            if (memcmp(&v, &orig_f64[i], sizeof(double)) == 0) {
-                local_skip[i] = 1;
-                Py_CLEAR(new_locals[i]);
-                continue;
-            }
             if (any_cont_written) {
                 if (new_locals[i] != NULL) {
                     ((PyFloatObject *)new_locals[i])->ob_fval = v;
@@ -12090,11 +12715,6 @@ _PyAngeloJit_TryLoopOSR(
         else if (lt == AJ_T_INT) {
             int64_t v = snap ? ctx.snap_i64[snap_depth][i] : ctx.locals_i64[i];
             wb_li64[i] = v;
-            if (v == orig_i64[i]) {
-                local_skip[i] = 1;
-                Py_CLEAR(new_locals[i]);
-                continue;
-            }
             if (any_cont_written) {
                 if (_PY_IS_SMALL_INT(v)) {
                     Py_CLEAR(new_locals[i]);
@@ -12110,15 +12730,18 @@ _PyAngeloJit_TryLoopOSR(
         else if (lt == AJ_T_BOOL) {
             int64_t v = (snap ? ctx.snap_i64[snap_depth][i] : ctx.locals_i64[i]) != 0 ? 1 : 0;
             wb_li64[i] = v;
-            if (v == orig_i64[i]) {
-                local_skip[i] = 1;
-                continue;
-            }
         }
     }
 
     for (int i = 0; i < jc->nslots; i++) {
         if (!jc->slots[i].written) continue;
+        int was_written = (((jc->slot_always_written & (1U << i)) != 0) && iter_consumed > 0) ||
+                          ((dyn_written & (1ULL << (32 + i))) != 0);
+        if (!was_written) {
+            slot_skip[i] = 1;
+            Py_CLEAR(new_slots[i]);
+            continue;
+        }
         int snap = (use_outer_snap && jc->slots[i].snap_needed) ||
                    (use_inner_snap && deopt_il->slot_snap[i]);
         PyObject *obj = frame->localsplus[jc->slots[i].local_idx];
@@ -12126,11 +12749,6 @@ _PyAngeloJit_TryLoopOSR(
         if (jc->slots[i].val_type == AJ_T_FLOAT) {
             double v = snap ? ctx.snap_sf64[snap_depth][i] : ctx.slots_f64[i];
             wb_sf64[i] = v;
-            if (memcmp(&v, &orig_sf64[i], sizeof(double)) == 0) {
-                slot_skip[i] = 1;
-                Py_CLEAR(new_slots[i]);
-                continue;
-            }
             if (any_cont_written) {
                 if (new_slots[i] != NULL) {
                     ((PyFloatObject *)new_slots[i])->ob_fval = v;
@@ -12143,11 +12761,6 @@ _PyAngeloJit_TryLoopOSR(
         else {
             int64_t v = snap ? ctx.snap_si64[snap_depth][i] : ctx.slots_i64[i];
             wb_si64[i] = v;
-            if (v == orig_si64[i]) {
-                slot_skip[i] = 1;
-                Py_CLEAR(new_slots[i]);
-                continue;
-            }
             if (any_cont_written) {
                 if (_PY_IS_SMALL_INT(v)) {
                     Py_CLEAR(new_slots[i]);
@@ -12200,7 +12813,6 @@ _PyAngeloJit_TryLoopOSR(
     }
 
     /* Phase 2: ALL allocations succeeded -> commit atomically & infallibly! */
-    int64_t iter_consumed = orig_iter_len - ctx.range_len;
     if (jc->loop_kind == AJ_LOOP_RANGE) {
         rit->start = (long)ctx.range_start;
         rit->len   = (status == AJ_STATUS_LOOP_DONE) ? 0L : (long)ctx.range_len;
@@ -12225,6 +12837,11 @@ _PyAngeloJit_TryLoopOSR(
 
     for (int i = 0; i < jc->nlocals; i++) {
         if (!jc->local_written[i] || local_skip[i]) continue;
+        if (iter_wb_objs[i] != NULL) {
+            PyObject *o = Py_NewRef(iter_wb_objs[i]);
+            Py_XSETREF(frame->localsplus[i], o);
+            continue;
+        }
         uint8_t lt = jc->local_types[i];
         if (lt == AJ_T_FLOAT) {
             aj_commit_store_f64(&frame->localsplus[i], wb_lf64[i], new_locals[i]);
@@ -12320,15 +12937,19 @@ prealloc_bail:
     goto done;
 
 oom_cleanup:
+    /* Writeback OOM happens ONLY when !any_cont_written and BEFORE Phase 2 commit
+     * (zero side effects): clear MemoryError and fall back cleanly to CPython so
+     * MemoryError is raised at the exact bytecode offset! */
+    PyErr_Clear();
     AJ_RELEASE_ALL_VIEWS();
     for (int i = 0; i < jc->nlocals; i++) Py_XDECREF(new_locals[i]);
     for (int i = 0; i < jc->nslots; i++) Py_XDECREF(new_slots[i]);
     for (int k = 0; k < n_new_iters; k++) Py_XDECREF(new_iters[k]);
-    ret_code = -1;
+    ret_code = 0;
 
 done:
     if (--jc->in_use == 0 && jc->pending_free) {
-        PyMem_RawFree(jc);
+        aj_free_code_now(jc);
     }
     #undef AJ_RELEASE_ALL_VIEWS
     return ret_code;
@@ -12347,7 +12968,7 @@ bail_no_miss:
         }
     }
     if (--jc->in_use == 0 && jc->pending_free) {
-        PyMem_RawFree(jc);
+        aj_free_code_now(jc);
     }
     return 0;
 
@@ -12368,7 +12989,7 @@ guard_miss:
         jump_instr[1].cache = AJ_LOOP_BLACKLIST;
     }
     if (--jc->in_use == 0 && jc->pending_free) {
-        PyMem_RawFree(jc);
+        aj_free_code_now(jc);
     }
     return 0;
 }
@@ -12397,9 +13018,9 @@ _PyAngeloJit_TryCallFunc(
         return 0;
     }
 
-    AngeloJitCode *jc = (AngeloJitCode *)raw;
-    if (jc == NULL) {
-        /* Allocate tiny warmup stub */
+    AngeloJitCode *jc = NULL;
+    if (raw == NULL) {
+        /* Zero-allocation tagged warmup counter stored directly in co_executors */
         if (code->co_argcount > 6 || code->co_kwonlyargcount != 0 ||
             code->co_nlocals > AJ_MAX_LOCALS ||
             (code->co_flags & (CO_VARARGS | CO_VARKEYWORDS | CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR)) != 0 ||
@@ -12408,24 +13029,16 @@ _PyAngeloJit_TryCallFunc(
             code->co_executors = (_PyExecutorArray *)AJ_FUNC_BLACKLIST;
             return 0;
         }
-        jc = (AngeloJitCode *)PyMem_RawCalloc(1, sizeof(AngeloJitCode));
-        if (jc == NULL) {
-            return 0;
-        }
-        jc->code = code;
-        jc->co_version = code->co_version;
-        jc->warmup_calls = 1;
-        jc->compiled = 0;
-        code->co_executors = (_PyExecutorArray *)jc;
+        code->co_executors = (_PyExecutorArray *)AJ_MAKE_WARMUP_TAG(1U);
         return 0;
     }
-
-    if (!jc->compiled) {
-        if (++jc->warmup_calls < AJ_FUNC_WARMUP) {
+    if (AJ_IS_WARMUP_TAG(raw)) {
+        uintptr_t cnt = AJ_WARMUP_COUNT(raw) + 1U;
+        if (cnt < AJ_FUNC_WARMUP) {
+            code->co_executors = (_PyExecutorArray *)AJ_MAKE_WARMUP_TAG(cnt);
             return 0;
         }
         AngeloJitCode *compiled = aj_compile_func(tstate, code, frame);
-        PyMem_RawFree(jc);
         if (compiled == NULL) {
             code->co_executors = (_PyExecutorArray *)AJ_FUNC_BLACKLIST;
             return 0;
@@ -12433,12 +13046,20 @@ _PyAngeloJit_TryCallFunc(
         code->co_executors = (_PyExecutorArray *)compiled;
         jc = compiled;
     }
+    else {
+        jc = (AngeloJitCode *)raw;
+        if (jc->slab_gen != _Py_atomic_load_uint64_relaxed(&g_slab_gen)) {
+            code->co_executors = NULL;
+            aj_free_code_now(jc);
+            return 0;
+        }
+    }
 
     /* Verify self-recursion global/cell binding still equals this function */
     if (jc->self_ref_kind == 1) {
         PyDictObject *gdict = (PyDictObject *)frame->f_globals;
         if (gdict == NULL || !PyDict_CheckExact(gdict)) {
-            return 0;
+            goto func_guard_miss;
         }
         PyObject *gval = NULL;
         if (gdict->ma_values == NULL && DK_IS_UNICODE(gdict->ma_keys) &&
@@ -12451,17 +13072,17 @@ _PyAngeloJit_TryCallFunc(
         }
         if (gval == NULL) {
             if (!aj_dict_lookup_exact_unicode(gdict, jc->self_ref_name, &gval)) {
-                return 0;
+                goto func_guard_miss;
             }
         }
         if (gval != frame->f_funcobj) {
-            return 0;
+            goto func_guard_miss;
         }
     }
     else if (jc->self_ref_kind == 2) {
         PyObject *cell = frame->localsplus[jc->self_ref_cell];
         if (cell == NULL || !PyCell_Check(cell) || PyCell_GET(cell) != frame->f_funcobj) {
-            return 0;
+            goto func_guard_miss;
         }
     }
 
@@ -12470,15 +13091,16 @@ _PyAngeloJit_TryCallFunc(
     ctx.expected_instr_ver = code->_co_instrumentation_version;
     ctx.pyfloat_type = (uintptr_t)&PyFloat_Type;
     ctx.pylong_type  = (uintptr_t)&PyLong_Type;
+    ctx.ret_origin   = -1;
 
-    /* Validate globals / builtins / module attributes (e.g. `range`, `math`, constants) */
+    /* Validate globals / builtins / module attributes (e.g. `range`, `math`, constants; ABA-safe) */
     if (jc->nglobals > 0) {
         PyDictObject *gdict = (PyDictObject *)frame->f_globals;
         PyDictObject *bdict = (PyDictObject *)frame->f_builtins;
         if (gdict == NULL || !PyDict_CheckExact(gdict) ||
             gdict->ma_values != NULL || !DK_IS_UNICODE(gdict->ma_keys))
         {
-            return 0;
+            goto func_guard_miss;
         }
         int bdict_uni = (bdict != NULL && PyDict_CheckExact(bdict) &&
                          bdict->ma_values == NULL && DK_IS_UNICODE(bdict->ma_keys));
@@ -12490,111 +13112,200 @@ _PyAngeloJit_TryCallFunc(
         for (int i = 0; i < jc->nglobals; i++) {
             const AJGlobalSpec *gs = &jc->globals[i];
             PyObject *val = NULL;
+            int fast_hit = 0;
             if (gs->kind == AJ_G_MODULE) {
                 if (gver_ok && gs->entry_idx < gdict->ma_keys->dk_nentries) {
                     PyDictUnicodeEntry *ep = &DK_UNICODE_ENTRIES(gdict->ma_keys)[gs->entry_idx];
-                    if (ep->me_key == gs->name) val = ep->me_value;
+                    if (ep->me_key == gs->name && ep->me_value != NULL) {
+                        val = ep->me_value;
+                        fast_hit = 1;
+                    }
                 }
                 if (val == NULL && (!aj_dict_lookup_exact_unicode(gdict, gs->name, &val) || val == NULL))
-                    return 0;
+                    goto func_guard_miss;
             }
             else if (gs->kind == AJ_G_BUILTIN) {
                 if (gver_ok && bver_ok && gs->entry_idx < bdict->ma_keys->dk_nentries) {
                     PyDictUnicodeEntry *ep = &DK_UNICODE_ENTRIES(bdict->ma_keys)[gs->entry_idx];
-                    if (ep->me_key == gs->name) val = ep->me_value;
+                    if (ep->me_key == gs->name && ep->me_value != NULL) {
+                        val = ep->me_value;
+                        fast_hit = 1;
+                    }
                 }
                 if (val == NULL) {
-                    if (!bdict_uni) return 0;
+                    if (!bdict_uni) goto func_guard_miss;
                     PyObject *shadow = NULL;
                     if (!aj_dict_lookup_exact_unicode(gdict, gs->name, &shadow) || shadow != NULL)
-                        return 0;
+                        goto func_guard_miss;
                     if (!aj_dict_lookup_exact_unicode(bdict, gs->name, &val) || val == NULL)
-                        return 0;
+                        goto func_guard_miss;
                 }
             }
             else { /* AJ_G_MOD_ATTR */
-                if (gs->parent_src != AJ_SRC_GLOBAL || gs->parent_idx >= i) return 0;
+                if (gs->parent_src != AJ_SRC_GLOBAL || gs->parent_idx >= i) goto func_guard_miss;
                 PyObject *mod = live_globals[gs->parent_idx];
-                if (mod == NULL || !PyModule_CheckExact(mod)) return 0;
+                if (mod == NULL || !PyModule_CheckExact(mod)) goto func_guard_miss;
                 PyDictObject *mdict = (PyDictObject *)((PyModuleObject *)mod)->md_dict;
                 if (mdict == NULL || !PyDict_CheckExact(mdict) ||
                     mdict->ma_values != NULL || !DK_IS_UNICODE(mdict->ma_keys))
-                    return 0;
+                    goto func_guard_miss;
                 if (gs->mod_dk_version >= 2 &&
                     mdict->ma_keys->dk_version == gs->mod_dk_version &&
                     gs->entry_idx < mdict->ma_keys->dk_nentries)
                 {
                     PyDictUnicodeEntry *ep = &DK_UNICODE_ENTRIES(mdict->ma_keys)[gs->entry_idx];
-                    if (ep->me_key == gs->name) val = ep->me_value;
+                    if (ep->me_key == gs->name && ep->me_value != NULL) {
+                        val = ep->me_value;
+                        fast_hit = 1;
+                    }
                 }
                 if (val == NULL && (!aj_dict_lookup_exact_unicode(mdict, gs->name, &val) || val == NULL))
-                    return 0;
+                    goto func_guard_miss;
             }
             live_globals[i] = val;
             if (gs->val_type == AJ_T_FLOAT) {
-                if (!aj_unbox_f64(val, &ctx.globals_f64[i])) return 0;
+                if (!aj_unbox_f64(val, &ctx.globals_f64[i])) goto func_guard_miss;
             }
             else if (gs->val_type == AJ_T_INT) {
-                if (!aj_unbox_i64(val, &ctx.globals_i64[i])) return 0;
+                if (!aj_unbox_i64(val, &ctx.globals_i64[i])) goto func_guard_miss;
             }
             else if (gs->val_type == AJ_T_BOOL) {
-                if (!PyBool_Check(val)) return 0;
+                if (!PyBool_Check(val)) goto func_guard_miss;
                 ctx.globals_i64[i] = (val == Py_True) ? 1 : 0;
             }
-            else if (gs->val_type == AJ_T_MODULE || gs->val_type == AJ_T_INTRINSIC) {
-                if (val != gs->expected_obj) return 0;
+            else if (gs->val_type == AJ_T_INTRINSIC) {
+                (void)fast_hit;
+                if (aj_classify_intrinsic(tstate, val) != gs->intrinsic_id) goto func_guard_miss;
+            }
+            else if (gs->val_type == AJ_T_MODULE) {
+                if (!PyModule_CheckExact(val) || val != gs->expected_obj) goto func_guard_miss;
             }
             else {
-                return 0;
+                goto func_guard_miss;
             }
         }
     }
-    /* Cap native ARM64 recursion depth so total C stack usage is <= 128 KiB
-     * (safe even on 512 KiB worker pthreads); deeper recursion cleanly deopts
-     * to CPython heap frames. */
-    int64_t frame_bytes = (jc->native_frame_bytes >= 16) ? (int64_t)jc->native_frame_bytes : 128;
-    int64_t max_native_depth = (128 * 1024) / frame_bytes;
-    if (max_native_depth > 2048) max_native_depth = 2048;
-    ctx.rec_depth    = (tstate->py_recursion_remaining < max_native_depth)
-                       ? (int64_t)tstate->py_recursion_remaining
-                       : max_native_depth;
-    ctx.breaker_tick = AJ_BREAKER_PERIOD;
-    if (jc->is_recursive && ctx.rec_depth <= 4) {
-        return 0;
+
+    /* Cap native ARM64 recursion depth from REAL remaining C thread stack headroom
+     * (reserving 32 KiB for signals/CPython fallback and taking at most half of
+     * remaining headroom, capped at 128 KiB). Deeper recursion cleanly deopts to
+     * CPython heap frames even on tiny threading.stack_size(64*1024) threads! */
+    ctx.rec_depth = 0;
+    if (jc->is_recursive) {
+        size_t avail = 0;
+#ifdef __APPLE__
+        {
+            pthread_t self = pthread_self();
+            void *sbase = pthread_get_stackaddr_np(self);
+            size_t ssize = pthread_get_stacksize_np(self);
+            uintptr_t high = (uintptr_t)sbase;
+            uintptr_t low = (high >= ssize) ? (high - ssize) : 0U;
+            uintptr_t cur = (uintptr_t)&ctx;
+            if (cur > low && cur <= high && (size_t)(cur - low) > 32768U) {
+                avail = (size_t)(cur - low) - 32768U;
+            }
+        }
+#elif defined(__linux__)
+        {
+            static _Thread_local int aj_tls_stack_init = 0;
+            static _Thread_local uintptr_t aj_tls_stack_low = 0;
+            static _Thread_local uintptr_t aj_tls_stack_high = 0;
+            if (!aj_tls_stack_init) {
+                aj_tls_stack_init = 1;
+                pthread_attr_t attr;
+                if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+                    void *saddr = NULL;
+                    size_t ssize = 0;
+                    if (pthread_attr_getstack(&attr, &saddr, &ssize) == 0 && saddr != NULL) {
+                        aj_tls_stack_low = (uintptr_t)saddr;
+                        aj_tls_stack_high = aj_tls_stack_low + ssize;
+                    }
+                    pthread_attr_destroy(&attr);
+                }
+            }
+            uintptr_t low = aj_tls_stack_low;
+            uintptr_t high = aj_tls_stack_high;
+            uintptr_t cur = (uintptr_t)&ctx;
+            if (high > low && cur > low && cur <= high && (size_t)(cur - low) > 32768U) {
+                avail = (size_t)(cur - low) - 32768U;
+            }
+        }
+#endif
+        if (avail < 8192U) {
+            return 0;
+        }
+        size_t budget = avail / 2U;
+        if (budget > 128U * 1024U) budget = 128U * 1024U;
+        int64_t frame_bytes = (jc->native_frame_bytes >= 16) ? (int64_t)jc->native_frame_bytes : 128;
+        int64_t max_native_depth = (int64_t)(budget / (size_t)frame_bytes);
+        if (max_native_depth > 2048) max_native_depth = 2048;
+        ctx.rec_depth = (tstate->py_recursion_remaining < max_native_depth)
+                        ? (int64_t)tstate->py_recursion_remaining
+                        : max_native_depth;
+        if (ctx.rec_depth <= 4) {
+            return 0;
+        }
     }
+    ctx.breaker_tick = AJ_BREAKER_PERIOD;
 
     /* Unbox positional arguments */
     for (int i = 0; i < jc->arg_count; i++) {
         PyObject *arg = frame->localsplus[i];
         if (jc->local_types[i] == AJ_T_FLOAT) {
-            if (!aj_unbox_f64(arg, &ctx.locals_f64[i])) return 0;
+            if (!aj_unbox_f64(arg, &ctx.locals_f64[i])) goto func_guard_miss;
         }
         else if (jc->local_types[i] == AJ_T_INT) {
-            if (!aj_unbox_i64(arg, &ctx.locals_i64[i])) return 0;
+            if (!aj_unbox_i64(arg, &ctx.locals_i64[i])) goto func_guard_miss;
         }
         else if (jc->local_types[i] == AJ_T_BOOL) {
-            if (arg == NULL || !PyBool_Check(arg)) return 0;
+            if (arg == NULL || !PyBool_Check(arg)) goto func_guard_miss;
             ctx.locals_i64[i] = (arg == Py_True) ? 1 : 0;
         }
         else {
-            return 0;
+            goto func_guard_miss;
         }
     }
 
     jc->in_use++;
-    g_stat_func_entries++;
+    aj_stat_inc(&g_stat_func_entries);
     int64_t status = jc->entry(&ctx);
     uint8_t ret_type = jc->ret_type;
+    uint8_t arg_count = jc->arg_count;
+    int blacklist_func = 0;
+    if (status != 0) {
+        aj_stat_inc(&g_stat_deopts);
+        if (++jc->miss_count >= 64) {
+            blacklist_func = 1;
+        }
+    }
+    else {
+        jc->miss_count = 0;
+    }
+    if (blacklist_func) {
+        PyMutex_Lock(&g_jit_mutex);
+        if ((void *)code->co_executors == (void *)jc) {
+            code->co_executors = (_PyExecutorArray *)AJ_FUNC_BLACKLIST;
+            jc->pending_free = 1;
+        }
+        PyMutex_Unlock(&g_jit_mutex);
+    }
     if (--jc->in_use == 0 && jc->pending_free) {
-        PyMem_RawFree(jc);
+        aj_free_code_now(jc);
     }
     if (status != 0) {
-        g_stat_deopts++;
         return 0; /* zero side effects -> fall back cleanly to CPython */
     }
 
     PyObject *ret = NULL;
-    if (ret_type == AJ_T_FLOAT) {
+    if (ctx.ret_origin >= 0 && ctx.ret_origin < (int64_t)arg_count) {
+        ret = Py_NewRef(frame->localsplus[ctx.ret_origin]);
+    }
+    else if (ctx.ret_origin >= 1024 &&
+             (ctx.ret_origin - 1024) < PyTuple_GET_SIZE(code->co_consts))
+    {
+        ret = Py_NewRef(PyTuple_GET_ITEM(code->co_consts, (Py_ssize_t)(ctx.ret_origin - 1024)));
+    }
+    else if (ret_type == AJ_T_FLOAT) {
         ret = PyFloat_FromDouble(ctx.ret_f64);
     }
     else if (ret_type == AJ_T_INT) {
@@ -12607,10 +13318,23 @@ _PyAngeloJit_TryCallFunc(
         ret = Py_NewRef(Py_None);
     }
     if (ret == NULL) {
-        return -1;
+        /* Zero side effects -> clear MemoryError and let CPython raise at exact offset */
+        PyErr_Clear();
+        return 0;
     }
     *retval_out = ret;
     return 1;
+
+func_guard_miss:
+    if (++jc->miss_count >= 64) {
+        PyMutex_Lock(&g_jit_mutex);
+        if ((void *)code->co_executors == (void *)jc) {
+            code->co_executors = (_PyExecutorArray *)AJ_FUNC_BLACKLIST;
+            aj_release_code_locked(jc);
+        }
+        PyMutex_Unlock(&g_jit_mutex);
+    }
+    return 0;
 }
 
 void
@@ -12629,8 +13353,8 @@ _PyAngeloJit_InvalidateCode(PyCodeObject *co)
     raw = (void *)co->co_executors;
     if (raw != NULL) {
         co->co_executors = NULL;
-        if (raw != AJ_FUNC_BLACKLIST) {
-            aj_release_code((AngeloJitCode *)raw);
+        if (raw != AJ_FUNC_BLACKLIST && !AJ_IS_WARMUP_TAG(raw)) {
+            aj_release_code_locked((AngeloJitCode *)raw);
         }
     }
 
@@ -12644,7 +13368,7 @@ _PyAngeloJit_InvalidateCode(PyCodeObject *co)
                 _Py_atomic_store_uint32_relaxed(&g_loop_active_count,
                                                 g_loop_active_count - 1U);
             }
-            aj_release_code(jc);
+            aj_release_code_locked(jc);
         }
     }
     while (g_loop_high_water > 0 && g_loop_table[g_loop_high_water - 1U] == NULL) {
@@ -12663,12 +13387,15 @@ void
 _PyAngeloJit_Fini(void)
 {
     PyMutex_Lock(&g_jit_mutex);
-    g_jit_enabled = 0;
+    _Py_atomic_store_int_relaxed(&g_jit_enabled, -1);
+    _Py_atomic_store_uint64_relaxed(&g_slab_gen,
+                                    _Py_atomic_load_uint64_relaxed(&g_slab_gen) + 1U);
     for (uint32_t i = 0; i < g_loop_high_water; i++) {
         if (g_loop_table[i] != NULL) {
             AngeloJitCode *jc = g_loop_table[i];
             g_loop_table[i] = NULL;
-            aj_release_code(jc);
+            jc->slab = NULL;
+            aj_release_code_locked(jc);
         }
     }
     _Py_atomic_store_uint32_relaxed(&g_loop_active_count, 0);
@@ -12677,11 +13404,16 @@ _PyAngeloJit_Fini(void)
     g_slabs = NULL;
     while (s != NULL) {
         AJSlab *next = s->next;
+#ifndef __APPLE__
+        if (s->rw_mem != NULL) {
+            munmap(s->rw_mem, s->size);
+        }
+#endif
         munmap(s->mem, s->size);
         PyMem_RawFree(s);
         s = next;
     }
-    g_total_code_bytes = 0;
+    _Py_atomic_store_uint64_relaxed(&g_total_code_bytes, 0);
     PyMutex_Unlock(&g_jit_mutex);
 }
 
@@ -12692,12 +13424,12 @@ _PyAngeloJit_GetStats(void)
     if (d == NULL) return NULL;
     struct { const char *k; unsigned long long v; } items[] = {
         {"enabled",        (unsigned long long)aj_is_enabled()},
-        {"loops_compiled", (unsigned long long)g_stat_loops_compiled},
-        {"funcs_compiled", (unsigned long long)g_stat_funcs_compiled},
-        {"loop_entries",   (unsigned long long)g_stat_loop_entries},
-        {"func_entries",   (unsigned long long)g_stat_func_entries},
-        {"deopts",         (unsigned long long)g_stat_deopts},
-        {"code_bytes",     (unsigned long long)g_total_code_bytes},
+        {"loops_compiled", (unsigned long long)_Py_atomic_load_uint64_relaxed(&g_stat_loops_compiled)},
+        {"funcs_compiled", (unsigned long long)_Py_atomic_load_uint64_relaxed(&g_stat_funcs_compiled)},
+        {"loop_entries",   (unsigned long long)_Py_atomic_load_uint64_relaxed(&g_stat_loop_entries)},
+        {"func_entries",   (unsigned long long)_Py_atomic_load_uint64_relaxed(&g_stat_func_entries)},
+        {"deopts",         (unsigned long long)_Py_atomic_load_uint64_relaxed(&g_stat_deopts)},
+        {"code_bytes",     (unsigned long long)_Py_atomic_load_uint64_relaxed(&g_total_code_bytes)},
     };
     for (size_t i = 0; i < sizeof(items) / sizeof(items[0]); i++) {
         PyObject *val = PyLong_FromUnsignedLongLong(items[i].v);

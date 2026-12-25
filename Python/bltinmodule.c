@@ -28,9 +28,11 @@
 static int
 bltin_is_exact_array_type(PyTypeObject *tp)
 {
-    if (!(tp->tp_flags & Py_TPFLAGS_IMMUTABLETYPE) ||
-        tp->tp_base != &PyBaseObject_Type ||
-        strcmp(tp->tp_name, "array.array") != 0)
+    if (tp->tp_name == NULL ||
+        tp->tp_name[0] != 'a' ||
+        strcmp(tp->tp_name, "array.array") != 0 ||
+        !(tp->tp_flags & Py_TPFLAGS_IMMUTABLETYPE) ||
+        tp->tp_base != &PyBaseObject_Type)
     {
         return 0;
     }
@@ -3815,20 +3817,6 @@ bltin_sum_uint8(const unsigned char *p, Py_ssize_t len)
     return total;
 }
 
-static inline int
-sum_add_ssize_overflow(Py_ssize_t a, Py_ssize_t b, Py_ssize_t *out)
-{
-#if defined(__GNUC__) || defined(__clang__)
-    return __builtin_add_overflow(a, b, out);
-#else
-    if ((b > 0 && a > PY_SSIZE_T_MAX - b) || (b < 0 && a < PY_SSIZE_T_MIN - b)) {
-        return 1;
-    }
-    *out = a + b;
-    return 0;
-#endif
-}
-
 #ifdef __SIZEOF_INT128__
 static inline int
 sum_u64_bit_length(uint64_t v)
@@ -3849,13 +3837,149 @@ sum_u64_bit_length(uint64_t v)
 }
 #endif
 
+static inline int
+sum_sequence_fast_scan(PyObject *iterable, int is_list,
+                       Py_ssize_t *pi, int *pmode,
+                       long *pi_result, double *pf_result, double *pc)
+{
+    Py_ssize_t n = is_list ? PyList_GET_SIZE(iterable) : PyTuple_GET_SIZE(iterable);
+    Py_ssize_t i = *pi;
+    int mode = *pmode;
+    long i_result = *pi_result;
+    double f_result = *pf_result;
+    double c = *pc;
+    int done = 0; /* 0=fallback, 1=empty, 2=int done, 3=float done */
+
+    if (i == 0 && n == 0) {
+        done = 1;
+    }
+    else {
+        PyObject **items = is_list
+            ? ((PyListObject *)iterable)->ob_item
+            : ((PyTupleObject *)iterable)->ob_item;
+
+        if (mode == 0) {
+            for (; i < n; i++) {
+#if defined(__GNUC__) || defined(__clang__)
+                if (i + 8 < n) {
+                    __builtin_prefetch(items[i + 8], 0, 0);
+                }
+#endif
+                PyObject *item = items[i];
+                if (PyLong_CheckExact(item) || PyBool_Check(item)) {
+                    long b;
+                    int ov = 0;
+                    if (_PyLong_IsCompact((PyLongObject *)item)) {
+                        Py_ssize_t cv = _PyLong_CompactValue((PyLongObject *)item);
+#if SIZEOF_LONG < SIZEOF_SIZE_T
+                        if (cv < LONG_MIN || cv > LONG_MAX) {
+                            ov = 1;
+                            b = 0;
+                        }
+                        else {
+                            b = (long)cv;
+                        }
+#else
+                        b = (long)cv;
+#endif
+                    }
+                    else {
+                        b = PyLong_AsLongAndOverflow(item, &ov);
+                    }
+                    if (ov == 0 && (i_result >= 0 ? (b <= LONG_MAX - i_result)
+                                                  : (b >= LONG_MIN - i_result)))
+                    {
+                        i_result += b;
+                        continue;
+                    }
+                    mode = 2;
+                    break;
+                }
+                if (PyFloat_CheckExact(item)) {
+                    /* Seamless int -> float transition matching PyNumber_Add(i_result, item).
+                       Notice 0.0 + (-0.0) == +0.0, matching sum([-0.0]) -> 0.0. */
+                    f_result = (double)i_result + PyFloat_AS_DOUBLE(item);
+                    c = 0.0;
+                    i++;
+                    mode = 1;
+                    break;
+                }
+                mode = 2;
+                break;
+            }
+            if (mode == 0) {
+                done = 2;
+            }
+        }
+
+        if (mode == 1) {
+            for (; i < n; i++) {
+#if defined(__GNUC__) || defined(__clang__)
+                if (i + 8 < n) {
+                    __builtin_prefetch(items[i + 8], 0, 0);
+                }
+#endif
+                PyObject *item = items[i];
+                if (PyFloat_CheckExact(item)) {
+                    double x = PyFloat_AS_DOUBLE(item);
+                    double t = f_result + x;
+                    if (fabs(f_result) >= fabs(x)) {
+                        c += (f_result - t) + x;
+                    }
+                    else {
+                        c += (x - t) + f_result;
+                    }
+                    f_result = t;
+                    continue;
+                }
+                if (PyLong_Check(item)) {
+                    long value;
+                    int ov = 0;
+                    if (_PyLong_IsCompact((PyLongObject *)item)) {
+                        Py_ssize_t cv = _PyLong_CompactValue((PyLongObject *)item);
+#if SIZEOF_LONG < SIZEOF_SIZE_T
+                        if (cv < LONG_MIN || cv > LONG_MAX) {
+                            ov = 1;
+                            value = 0;
+                        }
+                        else {
+                            value = (long)cv;
+                        }
+#else
+                        value = (long)cv;
+#endif
+                    }
+                    else {
+                        value = PyLong_AsLongAndOverflow(item, &ov);
+                    }
+                    if (ov == 0) {
+                        f_result += (double)value;
+                        continue;
+                    }
+                }
+                mode = 3; /* fallback from float */
+                break;
+            }
+            if (mode == 1) {
+                done = 3;
+            }
+        }
+    }
+
+    *pi = i;
+    *pmode = mode;
+    *pi_result = i_result;
+    *pf_result = f_result;
+    *pc = c;
+    return done;
+}
+
 static PyObject *
 sum_sequence_fast(PyObject *iterable, PyObject *start, int is_list)
 {
-    Py_ssize_t n;
     Py_ssize_t i = 0;
     int mode = 0; /* 0 = int, 1 = float, 2 = exited int loop, 3 = exited float loop */
-    Py_ssize_t i_result = 0;
+    long i_result = 0;
     double f_result = 0.0;
     double c = 0.0;
     PyObject *result = NULL;
@@ -3886,107 +4010,22 @@ sum_sequence_fast(PyObject *iterable, PyObject *start, int is_list)
 resume_fast:
     {
         int done = 0; /* 0=fallback, 1=empty, 2=int done, 3=float done */
-        Py_BEGIN_CRITICAL_SECTION(iterable);
-        n = is_list ? PyList_GET_SIZE(iterable) : PyTuple_GET_SIZE(iterable);
-        if (i == 0 && n == 0) {
-            done = 1;
+        if (is_list) {
+            Py_BEGIN_CRITICAL_SECTION(iterable);
+            done = sum_sequence_fast_scan(iterable, 1, &i, &mode,
+                                          &i_result, &f_result, &c);
+            Py_END_CRITICAL_SECTION();
         }
         else {
-            PyObject **items = is_list
-                ? ((PyListObject *)iterable)->ob_item
-                : ((PyTupleObject *)iterable)->ob_item;
-
-            if (mode == 0) {
-                for (; i < n; i++) {
-#if defined(__GNUC__) || defined(__clang__)
-                    if (i + 8 < n) {
-                        __builtin_prefetch(items[i + 8], 0, 0);
-                    }
-#endif
-                    PyObject *item = items[i];
-                    if (PyLong_CheckExact(item) || PyBool_Check(item)) {
-                        Py_ssize_t b;
-                        int ov = 0;
-                        if (_PyLong_IsCompact((PyLongObject *)item)) {
-                            b = _PyLong_CompactValue((PyLongObject *)item);
-                        }
-                        else {
-                            b = PyLong_AsLongAndOverflow(item, &ov);
-                        }
-                        Py_ssize_t next_sum;
-                        if (ov == 0 && !sum_add_ssize_overflow(i_result, b, &next_sum)) {
-                            i_result = next_sum;
-                            continue;
-                        }
-                        mode = 2;
-                        break;
-                    }
-                    if (PyFloat_CheckExact(item)) {
-                        /* Seamless int -> float transition matching PyNumber_Add(i_result, item).
-                           Notice 0.0 + (-0.0) == +0.0, matching sum([-0.0]) -> 0.0. */
-                        f_result = (double)i_result + PyFloat_AS_DOUBLE(item);
-                        c = 0.0;
-                        i++;
-                        mode = 1;
-                        break;
-                    }
-                    mode = 2;
-                    break;
-                }
-                if (mode == 0) {
-                    done = 2;
-                }
-            }
-
-            if (mode == 1) {
-                for (; i < n; i++) {
-#if defined(__GNUC__) || defined(__clang__)
-                    if (i + 8 < n) {
-                        __builtin_prefetch(items[i + 8], 0, 0);
-                    }
-#endif
-                    PyObject *item = items[i];
-                    if (PyFloat_CheckExact(item)) {
-                        double x = PyFloat_AS_DOUBLE(item);
-                        double t = f_result + x;
-                        if (fabs(f_result) >= fabs(x)) {
-                            c += (f_result - t) + x;
-                        }
-                        else {
-                            c += (x - t) + f_result;
-                        }
-                        f_result = t;
-                        continue;
-                    }
-                    if (PyLong_Check(item)) {
-                        long value;
-                        int ov = 0;
-                        if (_PyLong_IsCompact((PyLongObject *)item)) {
-                            value = (long)_PyLong_CompactValue((PyLongObject *)item);
-                        }
-                        else {
-                            value = PyLong_AsLongAndOverflow(item, &ov);
-                        }
-                        if (ov == 0) {
-                            f_result += (double)value;
-                            continue;
-                        }
-                    }
-                    mode = 3; /* fallback from float */
-                    break;
-                }
-                if (mode == 1) {
-                    done = 3;
-                }
-            }
+            done = sum_sequence_fast_scan(iterable, 0, &i, &mode,
+                                          &i_result, &f_result, &c);
         }
-        Py_END_CRITICAL_SECTION();
 
         if (done == 1) {
             return start != NULL ? Py_NewRef(start) : PyLong_FromLong(0);
         }
         if (done == 2) {
-            return PyLong_FromSsize_t(i_result);
+            return PyLong_FromLong(i_result);
         }
         if (done == 3) {
             if (c && Py_IS_FINITE(c)) {
@@ -4005,7 +4044,7 @@ resume_fast:
         result = PyFloat_FromDouble(f_result);
     }
     else {
-        result = PyLong_FromSsize_t(i_result);
+        result = PyLong_FromLong(i_result);
     }
     if (result == NULL) {
         return NULL;
